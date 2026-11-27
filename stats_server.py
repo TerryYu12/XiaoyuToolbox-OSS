@@ -902,6 +902,89 @@ def save_hotkey(field, value):
     return {"ok": True, "hint": hint}, 200
 
 
+def _codex_get_status(_q):
+    import codex_switcher
+    return codex_switcher.get_codex_status(), 200
+
+
+def _codex_get_quota(q):
+    import codex_switcher
+    pid = (q.get("id") or [""])[0]
+    force = (q.get("force") or ["0"])[0] in ("1", "true")
+    return codex_switcher.get_codex_quota(pid or None, force=force), 200
+
+
+def _agent_monitor_get_state(q):
+    import agent_monitor
+    fp = (q.get("fingerprint") or [""])[0]
+    wk = (q.get("worker") or ["all"])[0]
+    try:
+        lim = int((q.get("limit") or ["45"])[0])
+    except ValueError:
+        lim = 45
+    return agent_monitor.get_state(limit=lim, fingerprint=fp, worker=wk), 200
+
+
+def _codex_post_dispatch(path, body):
+    import codex_switcher
+    if path == "/api/codex/switch":
+        return codex_switcher.switch_codex_account(body.get("target") or "big"), 200
+    if path == "/api/codex/save_current":
+        return codex_switcher.save_current_as_profile(body.get("name") or "", body.get("id")), 200
+    if path == "/api/codex/profile/save":
+        return codex_switcher.add_or_update_profile(body.get("name") or "", body.get("auth_content") or "", body.get("id")), 200
+    if path == "/api/codex/profile/delete":
+        return codex_switcher.delete_codex_profile(body.get("id") or ""), 200
+    if path == "/api/codex/reorder":
+        return codex_switcher.reorder_codex_profiles(body.get("order") or []), 200
+    if path == "/api/codex/profile/move":
+        return codex_switcher.move_codex_profile(body.get("id") or "", body.get("direction") or "up"), 200
+    if path == "/api/codex/exchange_rt":
+        return codex_switcher.exchange_codex_rt((body.get("rt") or "").strip()), 200
+    if path == "/api/codex/refresh_token":
+        return codex_switcher.refresh_codex_profile((body.get("id") or "").strip() or None), 200
+    return None, 404
+
+
+def _dispatch_get_table(path, q):
+    routes = {
+        "/api/modules/state": lambda _q: (module_runtime.module_state(), 200),
+        "/api/stats/health": lambda _q: (health(), 200),
+        "/api/codex/status": _codex_get_status,
+        "/api/codex/quota": _codex_get_quota,
+        "/api/translate/config": lambda _q: (translate_backend.load_trans_engine_config(), 200),
+        "/api/clipboard/history": lambda _q: (clipboard_history.get_state(), 200),
+        "/api/games/epic": lambda _q: (epic_claimer.get_state(), 200),
+        "/api/agent-monitor/state": _agent_monitor_get_state,
+    }
+    fn = routes.get(path)
+    if fn is None:
+        return False, 404, None
+    payload, code = fn(q)
+    return True, code, payload
+
+
+def _dispatch_post_table(path, body):
+    if path.startswith("/api/codex/"):
+        payload, code = _codex_post_dispatch(path, body)
+        if payload is not None:
+            return True, code, payload
+    if path == "/api/modules/install":
+        ret = module_runtime.install_module(str(body.get("id") or ""))
+        return True, (200 if ret.get("ok") else 400), ret
+    if path == "/api/modules/uninstall":
+        ret = module_runtime.uninstall_module(str(body.get("id") or ""), delete_data=bool(body.get("deleteData")))
+        return True, (200 if ret.get("ok") else 400), ret
+    if path == "/api/games/epic/refresh":
+        return True, 200, epic_claimer.refresh_now(force=True)
+    if path == "/api/games/epic/claim":
+        offer_ids = body.get("offerIds")
+        return True, 200, epic_claimer.start_claim(offer_ids if isinstance(offer_ids, list) else None, source="manual")
+    if path == "/api/games/epic/auto":
+        return True, 200, epic_claimer.set_auto(body.get("enabled"))
+    return False, 404, None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "XiaoyuToolboxServer/" + app_version()
 
@@ -983,8 +1066,9 @@ class Handler(BaseHTTPRequestHandler):
             # 模块物理隔离闸：已卸载模块的接口一律 404（核心接口不在映射表，不受影响）
             if not module_runtime.gate(p):
                 return self._json({"error": "not found"}, 404)
-            if p == "/api/modules/state":
-                return self._json(module_runtime.module_state())
+            handled, code, payload = _dispatch_get_table(p, q)
+            if handled:
+                return self._json(payload, code)
             if p.startswith("/api/cleaner/"):
                 handled, code, payload = cleaner_api.dispatch("GET", p, {})
                 if handled:
@@ -1008,8 +1092,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(stats_api.tools_overview(_since_from_query(q)))
             if p == "/api/appearance":
                 return self._json(load_appearance_config())
-            if p == "/api/stats/health":
-                return self._json(health())
             # 仪表盘「实时脉搏」：速率/小时堆叠/请求波/请求流/工具日序列。
             # 30s 轮询接口，只做轻量只读——CC 账号 5 小时窗口并的是巡检快照
             # 单飞 + 2s 缓存：/tools 全盘扫描等重请求并发时（多常驻页面 +
@@ -1078,35 +1160,21 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/webui/version":
                 return self._json({"version": webui_version(), "app_version": app_version(), "webui_dir": WEBUI})
             # === Agent 专区与账号切换接口 ===
-            if p == "/api/codex/status":
-                import codex_switcher
-                return self._json(codex_switcher.get_codex_status())
-
-            if p == "/api/codex/quota":
-                import codex_switcher
-                pid = (q.get("id") or [""])[0]
-                force = (q.get("force") or ["0"])[0] in ("1", "true")
-                return self._json(codex_switcher.get_codex_quota(pid or None, force=force))
-
-            # === Antigravity 专区（Google Antigravity 多账号切换与矩阵）===
             if p == "/api/antigravity/status":
+                force = (q.get("force") or ["0"])[0] in ("1", "true")
                 import antigravity_switcher
-                return self._json(antigravity_switcher.get_antigravity_status())
+                return self._json(antigravity_switcher.get_antigravity_status(force_quota=force))
 
             if p == "/api/antigravity/quota":
+                pid = (q.get("id") or [""])[0]
+                force = (q.get("force") or ["0"])[0] in ("1", "true")
                 import antigravity_switcher
-                return self._json({"ok": True, "quota": antigravity_switcher.get_quota_summary()})
+                return self._json(antigravity_switcher.get_antigravity_quota(pid or None, force=force))
 
-            if p == "/api/translate/config":
-                return self._json(translate_backend.load_trans_engine_config())
-
-            # === 剪贴板历史接口 ===
-            if p == "/api/clipboard/history":
-                return self._json(clipboard_history.get_state())
-
-            # === 游戏专区接口 ===
-            if p == "/api/games/epic":
-                return self._json(epic_claimer.get_state())
+            if p == "/api/antigravity/quotas":
+                force = (q.get("force") or ["0"])[0] in ("1", "true")
+                import antigravity_switcher
+                return self._json(antigravity_switcher.get_all_antigravity_quotas(force=force))
 
             if p == "/api/clashnodes/env":
                 try: return self._json(clash_node_check.env_status())
@@ -1267,16 +1335,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "外观配置 JSON 无效"}, 400)
             body = {}
         try:
-            # === 功能模块管理（核心接口：本身不经过模块闸） ===
-            if u.path == "/api/modules/install":
-                ret = module_runtime.install_module(
-                    str(body.get("id") or ""))
-                return self._json(ret, 200 if ret.get("ok") else 400)
-            if u.path == "/api/modules/uninstall":
-                ret = module_runtime.uninstall_module(
-                    str(body.get("id") or ""),
-                    delete_data=bool(body.get("deleteData")))
-                return self._json(ret, 200 if ret.get("ok") else 400)
+            handled, code, payload = _dispatch_post_table(u.path, body)
+            if handled:
+                return self._json(payload, code)
             if u.path.startswith("/api/cleaner/"):
                 handled, code, payload = cleaner_api.dispatch("POST", u.path, body)
                 if handled:
@@ -1343,51 +1404,6 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": True, "started": started,
                                        "hint": "抓取已在后台执行" if started else "已有刷新任务在运行"})
                 return self._json({"ok": False, "error": "ai_fetcher 不可用"}, 500)
-
-            # === Agent 专区操作接口 ===
-            if u.path == "/api/codex/switch":
-                target = body.get("target") or "big"
-                import codex_switcher
-                return self._json(codex_switcher.switch_codex_account(target))
-
-            if u.path == "/api/codex/save_current":
-                name = body.get("name") or ""
-                profile_id = body.get("id")
-                import codex_switcher
-                return self._json(codex_switcher.save_current_as_profile(name, profile_id))
-
-            if u.path == "/api/codex/profile/save":
-                name = body.get("name") or ""
-                auth_content = body.get("auth_content") or ""
-                profile_id = body.get("id")
-                import codex_switcher
-                return self._json(codex_switcher.add_or_update_profile(name, auth_content, profile_id))
-
-            if u.path == "/api/codex/profile/delete":
-                profile_id = body.get("id") or ""
-                import codex_switcher
-                return self._json(codex_switcher.delete_codex_profile(profile_id))
-
-            if u.path == "/api/codex/reorder":
-                order = body.get("order") or []
-                import codex_switcher
-                return self._json(codex_switcher.reorder_codex_profiles(order))
-
-            if u.path == "/api/codex/profile/move":
-                pid = body.get("id") or ""
-                direction = body.get("direction") or "up"
-                import codex_switcher
-                return self._json(codex_switcher.move_codex_profile(pid, direction))
-
-            if u.path == "/api/codex/exchange_rt":
-                rt = (body.get("rt") or "").strip()
-                import codex_switcher
-                return self._json(codex_switcher.exchange_codex_rt(rt))
-
-            if u.path == "/api/codex/refresh_token":
-                pid = (body.get("id") or "").strip()
-                import codex_switcher
-                return self._json(codex_switcher.refresh_codex_profile(pid or None))
 
             # === Antigravity 专区操作接口 ===
             if u.path == "/api/antigravity/switch":
@@ -1485,17 +1501,6 @@ class Handler(BaseHTTPRequestHandler):
                         body.get("enabled")))
                 return self._json({"error": f"未知 action: {action}"}, 400)
 
-            # === 游戏专区操作接口 ===
-            if u.path == "/api/games/epic/refresh":
-                return self._json(epic_claimer.refresh_now(force=True))
-            if u.path == "/api/games/epic/claim":
-                offer_ids = body.get("offerIds")
-                return self._json(epic_claimer.start_claim(
-                    offer_ids if isinstance(offer_ids, list) else None,
-                    source='manual'))
-            if u.path == "/api/games/epic/auto":
-                return self._json(epic_claimer.set_auto(body.get("enabled")))
-
             # === 热键改键接口 ===
             if u.path == "/api/hotkeys":
                 ret, code = save_hotkey(body.get("key") or "",
@@ -1587,6 +1592,11 @@ def start_in_thread():
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="小宇工具箱后端服务")
+    parser.add_argument("--port", type=int, default=PORT)
+    args, _unknown = parser.parse_known_args()
+    port = args.port
     if any(module_runtime.module_enabled(m) for m in module_runtime.AI_GROUP):
         if ai_fetcher:
             ai_fetcher.start_scheduler()
@@ -1595,9 +1605,9 @@ def main():
     if module_runtime.module_enabled("games"):
         epic_claimer.start_scheduler()
     stats_api.warm_caches()
-    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv = ThreadingHTTPServer((HOST, port), Handler)
     srv.daemon_threads = True
-    print(f"Token 统计服务: http://{HOST}:{PORT}/  (Ctrl+C 退出)", flush=True)
+    print(f"Token 统计服务: http://{HOST}:{port}/  (Ctrl+C 退出)", flush=True)
     print(f"  webui 目录: {WEBUI}", flush=True)
     try:
         srv.serve_forever()

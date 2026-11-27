@@ -196,6 +196,83 @@ class TestAntigravitySwitcher(unittest.TestCase):
         self.assertEqual(new_cred["token"]["access_token"], "new_access_token")
         mock_exchange.assert_called_once_with("1//valid_rt")
 
+    def test_parse_quota_summary(self):
+        raw_quota = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-weekly",
+                            "displayName": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remainingFraction": 0.85,
+                            "resetTime": "2026-12-01T08:00:00Z",
+                            "description": "Weekly refresh in 6 days"
+                        },
+                        {
+                            "bucketId": "gemini-5h",
+                            "displayName": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remainingFraction": 0.42,
+                            "resetTime": "2026-11-24T12:00:00Z",
+                            "description": "5h refresh in 2 hours"
+                        }
+                    ]
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {
+                            "bucketId": "3p-weekly",
+                            "window": "weekly",
+                            "remainingFraction": 1.0
+                        },
+                        {
+                            "bucketId": "3p-5h",
+                            "window": "5h",
+                            "remainingFraction": 0.95,
+                            "resetTime": "2026-11-24T12:30:00Z"
+                        }
+                    ]
+                }
+            ]
+        }
+        res = antigravity_switcher.parse_quota_summary(raw_quota)
+        self.assertEqual(res["gemini_5h_pct"], 42.0)
+        self.assertEqual(res["gemini_5h_reset"], "2026-11-24T12:00:00Z")
+        self.assertIsNotNone(res["gemini_5h_reset_epoch"])
+        self.assertEqual(res["gemini_weekly_pct"], 85.0)
+        self.assertEqual(res["tp_5h_pct"], 95.0)
+        self.assertEqual(res["tp_weekly_pct"], 100.0)
+
+    @patch("antigravity_switcher._fetch_remote_quota_for_token")
+    def test_get_antigravity_quota_mocked(self, mock_fetch):
+        mock_fetch.return_value = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-5h",
+                            "window": "5h",
+                            "remainingFraction": 0.9,
+                            "resetTime": "2026-11-24T15:00:00Z"
+                        }
+                    ]
+                }
+            ]
+        }
+        cred = {
+            "token": {"access_token": "valid_token_xyz_123"},
+            "id_token_email": "test_quota@gmail.com"
+        }
+        antigravity_switcher.add_or_update_profile("额度测试号", cred, profile_id="pq-1")
+        quota_res = antigravity_switcher.get_antigravity_quota("pq-1", force=True)
+        self.assertTrue(quota_res["ok"])
+        self.assertEqual(quota_res["id"], "pq-1")
+        self.assertEqual(quota_res["summary"]["gemini_5h_pct"], 90.0)
+
 
 if __name__ == "__main__":
     unittest.main()

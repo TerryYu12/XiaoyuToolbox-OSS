@@ -32,8 +32,13 @@ webui_files = [
     ('sample_data.js', 'webui'),
     ('zp.css', 'webui'),
     ('cleaner.css', 'webui'),
+    ('ag.css', 'webui'),
     ('games.css', 'webui'),
     ('games.js', 'webui'),
+    ('codex_zone.js', 'webui'),
+    ('cleaner_zone.js', 'webui'),
+    ('agent_monitor.css', 'webui'),
+    ('agent_monitor.js', 'webui'),
     ('icons/app_logo.svg', 'webui/icons'),
     ('icons/quota-antigravity.png', 'webui/icons'),
     ('icons/quota-claude.png', 'webui/icons'),
@@ -88,6 +93,8 @@ a = Analysis(
         'translate_backend', 'stats_server', 'stats_api',
         'ai_hub', 'ai_media_rankings',
         'codex_switcher',       # OpenAI 专区（开源保留的 Agent 模块）
+        'codex_rollout_index',  # Codex rollout 文件共享索引
+        'agent_monitor',        # Agent 实时监控多引擎只读聚合
         'antigravity_switcher',  # Antigravity 专区与账号切换矩阵
         'antigravity_quota',
         'clipboard_utils',      # 公共剪贴板（独立零依赖实现）

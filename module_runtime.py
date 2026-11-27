@@ -19,7 +19,7 @@ import threading
 
 # -------------------------------------------------- 模块表（与 webui/app.js MODULE_DEFS 对齐）
 
-CORE_MODULES = ("dashboard", "status", "agent-codex")            # 核心，常驻不可卸载
+CORE_MODULES = ("dashboard", "status", "agent-codex", "agent-monitor")  # 核心，常驻不可卸载
 AI_GROUP = ("ai-briefing", "ai-news", "ai-rankings", "ai-compare")
 # appearance.json 缺 modules 字段时按此默认集处理（与前端 MODULE_DEFAULT_INSTALLED 一致）
 DEFAULT_INSTALLED = ("ai-briefing", "ai-news", "ai-rankings", "ai-compare",
@@ -30,6 +30,7 @@ MODULE_NAMES = {
     "dashboard": "仪表盘", "ai-briefing": "每日要闻", "ai-news": "实时快讯",
     "ai-rankings": "模型天梯", "ai-compare": "模型对比",
     "agent-codex": "OpenAI 专区",
+    "agent-monitor": "实时监控",
     "cleaner": "磁盘清理",
     "nodes": "节点检测", "translate": "翻译引擎", "clipboard": "剪贴板历史", "status": "设置",
     "games": "Epic喜加一",

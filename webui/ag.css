@@ -1,0 +1,567 @@
+/* ==========================================================================
+   Agent 美化 · Antigravity Glass (CDP 运行时注入) 专用样式表 - webui/ag.css
+   ========================================================================== */
+
+/* Antigravity 桌面端视窗全真模拟器 */
+.ag-mockup-wrapper {
+  background: #0d1117;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 10px);
+  overflow: hidden;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  margin-bottom: 16px;
+  position: relative;
+}
+
+.ag-mockup-header {
+  height: 32px;
+  background: rgba(18, 22, 30, 0.95);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+  gap: 8px;
+}
+
+.ag-mockup-frame {
+  height: 300px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background-size: cover !important;
+  background-position: center !important;
+  background-repeat: no-repeat !important;
+  overflow: hidden;
+  transition: background-image 0.25s ease;
+}
+
+/* 顶部应用标题栏（标签页示意） */
+.ag-mock-titlebar {
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  transition: background 0.2s ease;
+}
+
+.ag-mock-titlebar-tab {
+  font-size: 10px;
+  color: var(--text-2);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 5px;
+  padding: 2px 9px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ag-mock-titlebar-tab.active {
+  color: #fff;
+  background: rgba(77, 171, 247, 0.16);
+  border-color: rgba(77, 171, 247, 0.32);
+}
+
+/* 主体区：左侧会话列表 + 中栏对话流 */
+.ag-mock-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.ag-mock-sidebar {
+  width: 118px;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  padding: 10px 7px;
+  gap: 7px;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: background 0.2s ease;
+}
+
+.ag-mock-sidebar-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 7px;
+  font-size: 10.5px;
+  border-radius: 6px;
+  color: var(--text-2);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.ag-mock-sidebar-item.active {
+  color: #fff;
+  background: rgba(77, 171, 247, 0.18);
+  border: 1px solid rgba(77, 171, 247, 0.3);
+}
+
+.ag-mock-center {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 12px;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  transition: background 0.2s ease;
+  position: relative;
+  min-width: 0;
+}
+
+.ag-mock-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+/* 消息卡片:Antigravity 真机为近全宽圆角卡片流,非左右窄气泡 (2026-10-11 CDP 实机校准) */
+.ag-mock-bubble-ai {
+  align-self: stretch;
+  max-width: 100%;
+  background: rgba(18, 22, 32, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  padding: 8px 11px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #e6edf3;
+  backdrop-filter: blur(10px);
+}
+
+.ag-mock-bubble-user {
+  align-self: stretch;
+  max-width: 100%;
+  background: rgba(77, 171, 247, 0.55);
+  border: 1px solid rgba(77, 171, 247, 0.35);
+  border-radius: 10px;
+  padding: 8px 11px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #fff;
+  backdrop-filter: blur(10px);
+}
+
+/* 底部 Agent 输入框（对应 data-testid="agent-input-box"） */
+.ag-mock-inputbox {
+  background: rgba(18, 22, 32, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+  backdrop-filter: blur(12px);
+}
+
+/* 遮罩预设胶囊按钮 */
+.ag-pill-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.ag-preset-pill {
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-2);
+  font-size: 11px;
+  padding: 3px 10px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ag-preset-pill:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-1);
+}
+
+.ag-preset-pill.active {
+  border-color: var(--accent);
+  background: rgba(77, 171, 247, 0.16);
+  color: #fff;
+}
+
+/* ==========================================================================
+   Antigravity 专区 · 遥测控制台与多账号额度矩阵看板
+   ========================================================================== */
+
+.ag-console {
+  margin-bottom: 16px;
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.05) 0%, rgba(20, 24, 38, 0.6) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.18);
+  border-radius: 14px;
+}
+
+.ag-console .telemetry-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.ag-console-sub {
+  font-size: 11.5px;
+  color: var(--tx3);
+  font-weight: normal;
+  margin-left: 6px;
+}
+
+.ag-matrix-card {
+  margin-bottom: 16px;
+}
+
+.ag-matrix-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ag-view-toggle {
+  display: inline-flex;
+  background: var(--s2);
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.ag-view-btn {
+  border: none;
+  background: transparent;
+  color: var(--tx3);
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  transition: all 0.15s ease;
+}
+
+.ag-view-btn:hover {
+  color: var(--tx);
+}
+
+.ag-view-btn.is-active {
+  background: var(--s3);
+  color: var(--tx);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+}
+
+/* 账号卡片网格 */
+.ag-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 14px;
+  padding: 16px;
+}
+
+.ag-account-card {
+  background: var(--s2);
+  border: 1px solid var(--hair);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  position: relative;
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+}
+
+.ag-account-card:hover {
+  border-color: rgba(56, 189, 248, 0.35);
+  transform: translateY(-2px);
+  box-shadow: 0 6px 18px rgba(0,0,0,0.25);
+}
+
+.ag-account-card.is-active {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.08) 0%, var(--s2) 100%);
+  box-shadow: 0 0 18px rgba(56, 189, 248, 0.12);
+}
+
+.ag-account-card.is-cooldown {
+  border-left: 3px solid var(--err);
+}
+
+/* 卡片顶栏 */
+.ag-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ag-card-id-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: rgba(255,255,255,0.06);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--tx2);
+  flex-shrink: 0;
+}
+
+.ag-account-card.is-active .ag-card-id-badge {
+  background: rgba(56, 189, 248, 0.2);
+  color: #38bdf8;
+}
+
+.ag-card-user-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.ag-card-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ag-card-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--tx);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ag-card-email {
+  font-size: 12px;
+  color: var(--tx3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  transition: color 0.15s;
+}
+
+.ag-card-email:hover {
+  color: #38bdf8;
+}
+
+.ag-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ag-badge {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.ag-badge.active {
+  background: rgba(56, 189, 248, 0.2);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+}
+
+.ag-badge.ready {
+  background: rgba(16, 185, 129, 0.15);
+  color: #10b981;
+  border: 1px solid rgba(16, 185, 129, 0.3);
+}
+
+.ag-badge.standby {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--tx3);
+  border: 1px solid var(--hair);
+}
+
+.ag-badge.cooldown {
+  background: rgba(239, 68, 68, 0.15);
+  color: #ef4444;
+  border: 1px solid rgba(239, 68, 68, 0.3);
+}
+
+.ag-badge.token-rt {
+  background: rgba(16, 185, 129, 0.1);
+  color: #10b981;
+  font-size: 10px;
+}
+
+.ag-badge.token-warn {
+  background: rgba(245, 158, 11, 0.12);
+  color: #f59e0b;
+  font-size: 10px;
+}
+
+/* 额度进度条与重置指标 */
+.ag-card-quota-box {
+  background: var(--s1);
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ag-quota-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ag-quota-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.ag-quota-title {
+  color: var(--tx2);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+}
+
+.ag-quota-pct {
+  font-family: var(--font-mono, monospace);
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.ag-quota-bar-bg {
+  height: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.ag-quota-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.4s ease;
+}
+
+.ag-reset-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--tx3);
+  margin-top: 1px;
+}
+
+.ag-reset-pill i {
+  font-size: 12px;
+}
+
+.ag-reset-pill.ready {
+  color: #10b981;
+}
+
+.ag-reset-pill.cooldown {
+  color: #ef4444;
+  font-weight: 600;
+}
+
+.ag-reset-pill.warning {
+  color: #f59e0b;
+}
+
+/* 3P 模型简报行 */
+.ag-3p-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--tx3);
+  padding-top: 6px;
+  border-top: 1px dashed var(--hair);
+}
+
+.ag-3p-chips {
+  display: flex;
+  gap: 6px;
+}
+
+.ag-3p-chip {
+  background: rgba(255, 255, 255, 0.04);
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono, monospace);
+  color: var(--tx2);
+}
+
+/* 卡片底栏 */
+.ag-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.ag-card-meta {
+  font-size: 11px;
+  color: var(--tx3);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ag-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+
+.ag-account-card.is-active .btn-switch {
+  background: rgba(56, 189, 248, 0.15);
+  color: #38bdf8;
+  border-color: transparent;
+  cursor: default;
+}
+
+/* 表格视图中的重置指示器 */
+.ag-tbl-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 140px;
+}

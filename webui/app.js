@@ -132,6 +132,7 @@
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
   }
+  window.escapeHtml = escapeHtml;
 
   // --- 可折叠面板状态管理与 localStorage 持久化 ---
   window.togglePanel = function(panelId) {
@@ -2636,9 +2637,11 @@
     { pattern: /claude[-_\s.]?(?:3[-_.]?5[-_\s.]?)?haiku|haiku[-_\s.]?3(?:\.5)?(?![.\d])/i, name: 'Claude 3.5 Haiku', input: 0.8, output: 4.0, cacheHit: 0.08 },
 
     // Google Gemini 4代 / 3.8代
-    { pattern: /gemini[-_\s.]?4[-_\s.]?argon|m669|m41[7-9]|m421/i, name: 'Gemini 4 Argon', input: 2.0, output: 10.0, cacheHit: 0.5 },
+    { pattern: /gemini[-_\s.]?4[-_\s.]?neon|m53[2-57]/i, name: 'Gemini 4 Neon', input: 2.0, output: 10.0, cacheHit: 0.5 },
+    { pattern: /gemini[-_\s.]?4[-_\s.]?argon|m668|m41[7-9]|m421/i, name: 'Gemini 4 Argon', input: 2.0, output: 10.0, cacheHit: 0.5 },
     { pattern: /gemini[-_\s.]?4[-_\s.]?carbon|m670/i, name: 'Gemini 4 Carbon', input: 2.0, output: 10.0, cacheHit: 0.5 },
     { pattern: /gemini[-_\s.]?4[-_\s.]?hydrogen|m52[5-9]|m53[01]/i, name: 'Gemini 4 Hydrogen', input: 1.5, output: 7.5, cacheHit: 0.375 },
+    { pattern: /orchestrator.*executor|m669/i, name: 'Orchestrator (Executor)', input: 1.5, output: 7.5, cacheHit: 0.375 },
     { pattern: /gemini[-_\s.]?3[-_.]?8[-_\s.]?flash|m31[89]|m32[02]/i, name: 'Gemini 3.8 Flash', input: 0.75, output: 3.75, cacheHit: 0.1875 },
     { pattern: /gemini[-_\s.]?3[-_.]?7[-_\s.]?flash|m29[89]|m30[01]/i, name: 'Gemini 3.7 Flash', input: 0.50, output: 2.50, cacheHit: 0.125 },
     { pattern: /gemini[-_\s.]?3[-_.]?5[-_\s.]?flash[-_\s.]?lite/i, name: 'Gemini 3.5 Flash-Lite', input: 0.30, output: 2.50, cacheHit: 0.075 },
@@ -3049,7 +3052,7 @@
     const commonModels = [
       'Claude Opus 5.5', 'Claude Sonnet 5.5', 'Claude Haiku 5.5', 'Claude Fable 5.2',
       'claude-3-7-sonnet', 'claude-3-5-sonnet', 'claude-3-opus', 'claude-3-5-haiku',
-      'Gemini 4 Argon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen', 'Gemini 3.8 Flash',
+      'Gemini 4 Neon', 'Gemini 4 Argon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen', 'Orchestrator (Executor)', 'Gemini 3.8 Flash',
       'gemini-2.0-flash', 'gemini-1.5-pro',
       'GPT-6 Astra', 'GPT-6.1 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna',
       'gpt-4o', 'gpt-4o-mini', 'o1', 'o3-mini',
@@ -8555,759 +8558,7 @@
     }, 3000);
   }
 
-  // ==========================================
-  // OpenAI 专区与账号矩阵切换器 (Codex Switcher)
-  // ==========================================
-  let _lastCodexStatus = null;
-  let _lastCodexQuota = null;
-
-  function initCodexPage() {
-    if (!initCodexPage._done) {
-      initCodexPage._done = true;
-      const btnRefresh = document.getElementById('btnCodexRefresh');
-      if (btnRefresh) btnRefresh.addEventListener('click', () => fetchCodexStatus());
-
-      const btnSaveCurrent = document.getElementById('btnCodexSaveCurrent');
-      if (btnSaveCurrent) btnSaveCurrent.addEventListener('click', () => window.saveCurrentCodexPrompt());
-
-      const btnSaveActiveInline = document.getElementById('btnCodexSaveActiveInline');
-      if (btnSaveActiveInline) btnSaveActiveInline.addEventListener('click', () => window.saveCurrentCodexPrompt());
-
-      const btnOpenAddModal = document.getElementById('btnCodexOpenAddModal');
-      if (btnOpenAddModal) btnOpenAddModal.addEventListener('click', () => window.openCodexModal());
-
-      const btnCloseModal = document.getElementById('btnCloseCodexModal');
-      if (btnCloseModal) btnCloseModal.addEventListener('click', () => window.closeCodexModal());
-
-      const btnCancelModal = document.getElementById('btnCancelCodexModal');
-      if (btnCancelModal) btnCancelModal.addEventListener('click', () => window.closeCodexModal());
-
-      const btnSubmitModal = document.getElementById('btnSubmitCodexModal');
-      if (btnSubmitModal) btnSubmitModal.addEventListener('click', () => submitCodexModal());
-
-      const btnFillCurrent = document.getElementById('btnCodexFillFromCurrent');
-      if (btnFillCurrent) btnFillCurrent.addEventListener('click', () => fillCodexModalFromCurrent());
-
-      const btnVerifyRt = document.getElementById('btnCodexVerifyRt');
-      const rtInput = document.getElementById('modalCodexRtInput');
-      async function verifyAndExchangeCodexRt() {
-        if (!rtInput) return;
-        const rt = rtInput.value.trim();
-        if (!rt) {
-          alert('请先粘贴 OpenAI 刷新令牌 (RT)！');
-          return;
-        }
-        if (btnVerifyRt) {
-          btnVerifyRt.disabled = true;
-          btnVerifyRt.innerHTML = '<i class="ph ph-spinner ph-spin"></i> 换取中…';
-        }
-        try {
-          const resp = await fetch('/api/codex/exchange_rt', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ rt })
-          });
-          const ret = await resp.json();
-          if (ret.ok) {
-            const authEl = document.getElementById('modalCodexAuthContent');
-            if (authEl) {
-              authEl.value = ret.auth_content;
-              updateCodexModalParsedPreview(ret.auth_content);
-            }
-            const nameInput = document.getElementById('modalCodexName');
-            if (nameInput && !nameInput.value.trim() && ret.email) {
-              nameInput.value = ret.email.split('@')[0];
-            }
-            alert(`Token 换取成功！已自动识别账号：${ret.email} (${(ret.plan_type || 'Plus').toUpperCase()})`);
-          } else {
-            alert('RT 换取失败: ' + (ret.error || '未知错误'));
-          }
-        } catch (e) {
-          alert('换取请求异常: ' + e.message);
-        } finally {
-          if (btnVerifyRt) {
-            btnVerifyRt.disabled = false;
-            btnVerifyRt.innerHTML = '<i class="ph ph-check"></i> 识别并换取';
-          }
-        }
-      }
-      if (btnVerifyRt) btnVerifyRt.addEventListener('click', verifyAndExchangeCodexRt);
-      if (rtInput) {
-        rtInput.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            verifyAndExchangeCodexRt();
-          }
-        });
-      }
-
-      const fileInput = document.getElementById('modalCodexFileInput');
-      if (fileInput) {
-        fileInput.addEventListener('change', (e) => {
-          const file = e.target.files && e.target.files[0];
-          if (file) {
-            const reader = new FileReader();
-            reader.onload = (evt) => {
-              const text = evt.target.result;
-              const authEl = document.getElementById('modalCodexAuthContent');
-              if (authEl) {
-                authEl.value = text;
-                updateCodexModalParsedPreview(text);
-              }
-            };
-            reader.readAsText(file);
-          }
-        });
-      }
-
-      const authContentEl = document.getElementById('modalCodexAuthContent');
-      if (authContentEl) {
-        authContentEl.addEventListener('input', () => {
-          updateCodexModalParsedPreview(authContentEl.value);
-        });
-      }
-
-      function setupCodexPromptCopy(btnId, textId) {
-        const btn = document.getElementById(btnId);
-        const textEl = document.getElementById(textId);
-        if (!btn || !textEl) return;
-
-        const doCopy = async () => {
-          const text = (textEl.innerText || textEl.textContent || '').trim();
-          if (!text) return;
-          let ok = false;
-          try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-              await navigator.clipboard.writeText(text);
-              ok = true;
-            }
-          } catch (_) {}
-          if (!ok) {
-            try {
-              const ta = document.createElement('textarea');
-              ta.value = text;
-              ta.style.position = 'fixed';
-              ta.style.opacity = '0';
-              document.body.appendChild(ta);
-              ta.select();
-              document.execCommand('copy');
-              document.body.removeChild(ta);
-              ok = true;
-            } catch (_) {}
-          }
-          if (ok) {
-            const oldHtml = btn.innerHTML;
-            btn.innerHTML = '<i class="ph ph-check" style="color:#10b981;"></i><span style="color:#10b981;font-weight:600;">已复制！</span>';
-            const oldBorder = textEl.style.borderColor;
-            textEl.style.borderColor = 'rgba(16,185,129,0.7)';
-            setTimeout(() => {
-              btn.innerHTML = oldHtml;
-              textEl.style.borderColor = oldBorder;
-            }, 1800);
-          } else {
-            alert('复制失败，请手动选中文本复制');
-          }
-        };
-
-        btn.addEventListener('click', doCopy);
-        textEl.addEventListener('click', doCopy);
-      }
-
-      setupCodexPromptCopy('btnCopyCodexPrompt1', 'codexPromptText1');
-      setupCodexPromptCopy('btnCopyCodexPrompt2', 'codexPromptText2');
-    }
-    fetchCodexStatus();
-  }
-
-  function updateCodexModalParsedPreview(text) {
-    const card = document.getElementById('modalCodexParsedCard');
-    const emailEl = document.getElementById('modalParsedEmail');
-    const idEl = document.getElementById('modalParsedId');
-    if (!card) return;
-    if (!text || !text.trim()) {
-      card.style.display = 'none';
-      return;
-    }
-    try {
-      const data = JSON.parse(text.trim());
-      const tokens = data.tokens || {};
-      let email = tokens.account_email || '未知邮箱';
-      if (tokens.id_token) {
-        const parts = tokens.id_token.split('.');
-        if (parts.length >= 2) {
-          try {
-            const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
-            if (payload.email) email = payload.email;
-          } catch (_) {}
-        }
-      }
-      const accId = tokens.account_id || '--';
-      if (emailEl) emailEl.textContent = email;
-      if (idEl) idEl.textContent = accId;
-      card.style.display = 'block';
-
-      // 如果名称为空，自动把邮箱前缀填入预设名称
-      const nameInput = document.getElementById('modalCodexName');
-      if (nameInput && !nameInput.value.trim() && email && email !== '未知邮箱') {
-        nameInput.value = email.split('@')[0];
-      }
-    } catch (_) {
-      card.style.display = 'none';
-    }
-  }
-
-  async function fillCodexModalFromCurrent() {
-    try {
-      const res = await fetch('/api/codex/status');
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data.current_active || !data.current_active.email || data.current_active.email === '未知邮箱') {
-        alert('当前客户端未检测到有效的已登录账号，请先在 Codex Desktop 登录！');
-        return;
-      }
-      // 从后端读取或抓取当前 auth
-      const authEl = document.getElementById('modalCodexAuthContent');
-      const nameInput = document.getElementById('modalCodexName');
-      if (nameInput && !nameInput.value.trim()) {
-        nameInput.value = data.current_active.email.split('@')[0] || '当前账号';
-      }
-      // 通过保存接口或者填入抓取提示
-      if (authEl) {
-        authEl.placeholder = '（将自动从当前客户端凭据提取）';
-        authEl.value = JSON.stringify({
-          auth_mode: 'chatgpt',
-          tokens: {
-            account_id: data.current_active.account_id,
-            account_email: data.current_active.email
-          },
-          _notice: '点击保存将直接同步当前客户端完整凭据'
-        }, null, 2);
-        updateCodexModalParsedPreview(authEl.value);
-      }
-    } catch (e) {
-      alert('读取当前登录态失败: ' + e.message);
-    }
-  }
-
-  window.openCodexModal = function(profile) {
-    const overlay = document.getElementById('codexModalOverlay');
-    const titleEl = document.getElementById('codexModalTitle');
-    const idEl = document.getElementById('modalCodexProfileId');
-    const nameEl = document.getElementById('modalCodexName');
-    const authEl = document.getElementById('modalCodexAuthContent');
-    const rtInput = document.getElementById('modalCodexRtInput');
-    const card = document.getElementById('modalCodexParsedCard');
-    const btnDelModal = document.getElementById('btnDeleteFromModal');
-
-    if (!overlay) return;
-    if (rtInput) rtInput.value = '';
-    if (profile) {
-      if (titleEl) titleEl.innerHTML = '<i class="ph ph-note-pencil" style="margin-right:6px;"></i>编辑 Codex 预设账号';
-      if (idEl) idEl.value = profile.id || '';
-      if (nameEl) nameEl.value = profile.name || '';
-      if (authEl) authEl.value = profile.authContents || '';
-      updateCodexModalParsedPreview(profile.authContents || '');
-      if (btnDelModal) {
-        btnDelModal.style.display = 'inline-flex';
-        btnDelModal.onclick = () => {
-          window.closeCodexModal();
-          window.deleteCodexProfile(profile.id, encodeURIComponent(profile.name));
-        };
-      }
-    } else {
-      if (titleEl) titleEl.innerHTML = '<i class="ph ph-user-plus" style="margin-right:6px;"></i>添加 Codex 预设账号';
-      if (idEl) idEl.value = '';
-      if (nameEl) nameEl.value = '';
-      if (authEl) authEl.value = '';
-      if (card) card.style.display = 'none';
-      if (btnDelModal) btnDelModal.style.display = 'none';
-    }
-    overlay.style.display = 'flex';
-  };
-
-  window.openCodexModalById = function(profileId) {
-    const profiles = (_lastCodexStatus && _lastCodexStatus.profiles) || [];
-    const target = profiles.find(p => p.id === profileId);
-    if (target) {
-      window.openCodexModal(target);
-    }
-  };
-
-  window.closeCodexModal = function() {
-    const overlay = document.getElementById('codexModalOverlay');
-    if (overlay) overlay.style.display = 'none';
-  };
-
-  async function submitCodexModal() {
-    const idEl = document.getElementById('modalCodexProfileId');
-    const nameEl = document.getElementById('modalCodexName');
-    const authEl = document.getElementById('modalCodexAuthContent');
-    const name = nameEl ? nameEl.value.trim() : '';
-    const auth = authEl ? authEl.value.trim() : '';
-    const profileId = idEl ? idEl.value.trim() : '';
-
-    if (!name) {
-      alert('请输入预设名称！');
-      return;
-    }
-
-    // 如果是通过「从当前客户端抓取」生成的占位
-    if (auth.includes('_notice') && !profileId) {
-      window.closeCodexModal();
-      window.saveCurrentCodexPrompt(name);
-      return;
-    }
-
-    if (!auth) {
-      alert('请输入或导入 auth.json 凭据内容！');
-      return;
-    }
-
-    try {
-      const resp = await fetch('/api/codex/profile/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: profileId || undefined,
-          name: name,
-          auth_content: auth
-        })
-      });
-      const ret = await resp.json();
-      if (ret.ok) {
-        window.closeCodexModal();
-        const resEl = document.getElementById('codexSwitchResult');
-        if (resEl) resEl.innerHTML = `<span style="color:#10b981;"><i class="ph ph-check-circle"></i> ${ret.message || '保存成功'}</span>`;
-        fetchCodexStatus();
-      } else {
-        alert('保存失败: ' + (ret.error || '未知错误'));
-      }
-    } catch (e) {
-      alert('保存异常: ' + e.message);
-    }
-  }
-
-  window.saveCurrentCodexPrompt = async function(prefilledName) {
-    const curr = _lastCodexStatus && _lastCodexStatus.current_active;
-    const defaultName = prefilledName || (curr && curr.email && curr.email !== '未知邮箱' ? curr.email.split('@')[0] : '我的账号');
-    const name = prompt('请输入新预设名称（将当前客户端已登录态保存至预设矩阵）：', defaultName);
-    if (!name || !name.trim()) return;
-
-    const resEl = document.getElementById('codexSwitchResult');
-    if (resEl) resEl.innerHTML = '<span style="color:#339cff;"><i class="ph ph-spinner ph-spin"></i> 正在读取并保存当前客户端凭据...</span>';
-    try {
-      const resp = await fetch('/api/codex/save_current', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: name.trim() })
-      });
-      const ret = await resp.json();
-      if (ret.ok) {
-        if (resEl) resEl.innerHTML = `<span style="color:#10b981;"><i class="ph ph-check-circle"></i> ${ret.message}</span>`;
-        fetchCodexStatus();
-      } else {
-        if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 保存失败: ${ret.error || '未知错误'}</span>`;
-      }
-    } catch (e) {
-      if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 请求异常: ${e.message}</span>`;
-    }
-  };
-
-  window.deleteCodexProfile = async function(profileId, encodedName) {
-    const name = decodeURIComponent(encodedName || '');
-    if (!confirm(`确认从账号矩阵中删除预设「${name || profileId}」吗？`)) {
-      return;
-    }
-    const resEl = document.getElementById('codexSwitchResult');
-    try {
-      const resp = await fetch('/api/codex/profile/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: profileId })
-      });
-      const ret = await resp.json();
-      if (ret.ok) {
-        if (resEl) resEl.innerHTML = `<span style="color:#10b981;"><i class="ph ph-check-circle"></i> ${ret.message || '已删除'}</span>`;
-        fetchCodexStatus();
-      } else {
-        alert('删除失败: ' + (ret.error || '未知错误'));
-      }
-    } catch (e) {
-      alert('删除异常: ' + e.message);
-    }
-  };
-
-  window.moveCodexProfile = async function(profileId, direction) {
-    const resEl = document.getElementById('codexSwitchResult');
-    try {
-      const resp = await fetch('/api/codex/profile/move', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: profileId, direction })
-      });
-      const ret = await resp.json();
-      if (ret.ok) {
-        fetchCodexStatus();
-      } else {
-        if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 排序调整失败: ${ret.error || '未知错误'}</span>`;
-      }
-    } catch (e) {
-      if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 请求异常: ${e.message}</span>`;
-    }
-  };
-
-  window.reorderCodexProfiles = async function(orderIds) {
-    const resEl = document.getElementById('codexSwitchResult');
-    try {
-      const resp = await fetch('/api/codex/reorder', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ order: orderIds })
-      });
-      const ret = await resp.json();
-      if (ret.ok) {
-        if (resEl) resEl.innerHTML = `<span style="color:#10b981;"><i class="ph ph-check-circle"></i> 排序已更新并保存</span>`;
-        fetchCodexStatus();
-      } else {
-        if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 保存排序失败: ${ret.error || '未知错误'}</span>`;
-      }
-    } catch (e) {
-      if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 保存排序异常: ${e.message}</span>`;
-    }
-  };
-
-  async function fetchCodexStatus() {
-    try {
-      const res = await fetch('/api/codex/status');
-      if (!res.ok) return;
-      const data = await res.json();
-      _lastCodexStatus = data;
-      renderCodexStatus(data);
-      fetchCodexQuota();
-    } catch (e) {
-      console.error('fetchCodexStatus error:', e);
-    }
-  }
-
-  async function fetchCodexQuota() {
-    try {
-      const res = await fetch('/api/codex/quota');
-      if (!res.ok) return;
-      const data = await res.json();
-      _lastCodexQuota = data;
-      renderCodexQuota(data);
-    } catch (e) {
-      console.error('fetchCodexQuota error:', e);
-    }
-  }
-
-  function renderCodexQuota(quota) {
-    const grid = document.getElementById('codexQuotaBarsGrid');
-    const statusTextEl = document.getElementById('codexQuotaStatusText');
-    const planBadge = document.getElementById('codexPlanBadge');
-    if (!grid) return;
-
-    if (!quota || !quota.ok) {
-      if (statusTextEl) statusTextEl.innerHTML = '<span style="color:#eab308;">官方配额未连接</span>';
-      grid.innerHTML = '<div style="padding:14px;text-align:center;font-size:13px;opacity:0.6;grid-column:1/-1;">暂未获取到 OpenAI 官方配额数据（请检查网络或点击右上角刷新）</div>';
-      if (planBadge) planBadge.style.display = 'none';
-      return;
-    }
-
-    if (planBadge) {
-      planBadge.style.display = 'inline-flex';
-      planBadge.textContent = (quota.plan_type || 'Plus').toUpperCase();
-    }
-    if (statusTextEl) statusTextEl.innerHTML = `<span style="color:#10b981;">● 实时在线 (${quota.updated_at || '就绪'})</span>`;
-
-    const prim = quota.primary_window || {};
-    const sec = quota.secondary_window || {};
-
-    function formatReset(secCount, resetAt) {
-      if (secCount && secCount > 0) {
-        const hours = Math.floor(secCount / 3600);
-        const mins = Math.floor((secCount % 3600) / 60);
-        if (hours > 0) return `约 ${hours} 小时 ${mins} 分后重置`;
-        return `约 ${mins} 分钟后重置`;
-      }
-      if (resetAt) {
-        const diff = Math.round((resetAt * 1000 - Date.now()) / 1000);
-        if (diff > 0) {
-          const hours = Math.floor(diff / 3600);
-          const mins = Math.floor((diff % 3600) / 60);
-          if (hours > 0) return `约 ${hours} 小时 ${mins} 分后重置`;
-          return `约 ${mins} 分钟后重置`;
-        }
-      }
-      return '就绪';
-    }
-
-    function renderWindowCard(title, iconColor, desc, usedPct, resetHint) {
-      const used = Math.max(0, Math.min(100, Math.round(usedPct || 0)));
-      const remaining = 100 - used;
-      let barColor = '#10b981';
-      if (used >= 80) barColor = '#ef4444';
-      else if (used >= 50) barColor = '#f59e0b';
-
-      return `
-        <div style="background:rgba(255,255,255,0.02);border:1px solid var(--border-color, rgba(255,255,255,0.06));border-radius:8px;padding:12px 14px;">
-          <div style="font-size:13.5px;font-weight:600;display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
-            <div style="display:flex;align-items:center;gap:6px;">
-              <i class="ph ph-sparkle" style="color:${iconColor};"></i> ${escapeHtml(title)}
-            </div>
-            <span style="font-size:11.5px;opacity:0.75;font-weight:normal;">剩余 ${remaining}%</span>
-          </div>
-          <div style="font-size:11.5px;opacity:0.65;margin-bottom:8px;">${escapeHtml(desc)}</div>
-          <div style="margin-top:8px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:4px;">
-              <span>已用: <strong>${used}%</strong> <span style="opacity:0.65;font-size:11px;">(${escapeHtml(resetHint)})</span></span>
-              <strong style="color:${barColor};font-size:13px;">${used}%</strong>
-            </div>
-            <div style="background:rgba(255,255,255,0.08);border-radius:999px;height:7px;overflow:hidden;">
-              <div style="background:${barColor};width:${used}%;height:100%;border-radius:999px;transition:width 0.3s ease;"></div>
-            </div>
-          </div>
-        </div>
-      `;
-    }
-
-    const primReset = formatReset(prim.reset_after_seconds, prim.reset_at);
-    const secReset = formatReset(sec.reset_after_seconds, sec.reset_at);
-
-    grid.innerHTML = `
-      ${renderWindowCard('5 小时会话窗口 (Primary Window)', '#10b981', '官方 5 小时高频突发并发额度，耗尽后进入短暂冷却', prim.used_percent, primReset)}
-      ${renderWindowCard('7 天周度额度 (Weekly Window)', '#3b82f6', '周度总体配额消耗进度，每周滚动重置', sec.used_percent, secReset)}
-    `;
-  }
-
-  window.refreshCodexToken = async function(profileId) {
-    const resEl = document.getElementById('codexSwitchResult');
-    if (resEl) resEl.innerHTML = '<span style="color:#339cff;"><i class="ph ph-spinner ph-spin"></i> 正在向 OpenAI 请求轮换刷新 Token...</span>';
-    try {
-      const resp = await fetch('/api/codex/refresh_token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: profileId })
-      });
-      const ret = await resp.json();
-      if (ret.ok) {
-        if (resEl) resEl.innerHTML = `<span style="color:#10b981;"><i class="ph ph-check-circle"></i> ${ret.message || 'Token 续期成功'}</span>`;
-        fetchCodexStatus();
-      } else {
-        alert('续期失败: ' + (ret.error || '未知错误'));
-      }
-    } catch (e) {
-      alert('续期请求异常: ' + e.message);
-    }
-  };
-
-  function renderCodexStatus(data) {
-    if (!data || !data.ok) return;
-    const act = data.current_active || {};
-    const emailEl = document.getElementById('codexActiveEmail');
-    const idEl = document.getElementById('codexActiveId');
-    const expEl = document.getElementById('codexActiveTokenExp');
-    const refEl = document.getElementById('codexActiveRefresh');
-    const badgeEl = document.getElementById('codexActiveBadge');
-
-    const hasActiveLogin = act.email && act.email !== '未知邮箱';
-
-    if (emailEl) emailEl.textContent = hasActiveLogin ? act.email : '未检测到登录态';
-    if (idEl) idEl.textContent = act.account_id || '--';
-    if (badgeEl) {
-      if (hasActiveLogin) {
-        badgeEl.textContent = '活跃中';
-        badgeEl.className = 'hud-badge online';
-      } else {
-        badgeEl.textContent = '未登录';
-        badgeEl.className = 'hud-badge offline';
-      }
-    }
-
-    if (expEl) {
-      if (act.has_refresh) {
-        if (act.exp_minutes != null && act.exp_minutes > 0) {
-          expEl.innerHTML = `<span style="color:#10b981;">有效 (剩余 ${act.exp_minutes} 分钟 · 支持 RT 续期)</span>`;
-        } else {
-          expEl.innerHTML = `<span style="color:#10b981;">支持 RT 续期 <span style="opacity:0.8;font-size:12px;">(点击表格「续期」即可刷新)</span></span>`;
-        }
-      } else if (act.exp_minutes != null) {
-        if (act.exp_minutes > 0) {
-          expEl.innerHTML = `<span style="color:#eab308;">短期有效 (剩余 ${act.exp_minutes} 分钟 · 无 RT)</span>`;
-        } else {
-          expEl.innerHTML = `<span style="color:#ef4444;">已过期 (${Math.abs(act.exp_minutes)} 分钟前)</span>`;
-        }
-      } else {
-        expEl.textContent = '--';
-      }
-    }
-    if (refEl) {
-      refEl.innerHTML = act.has_refresh ? '<span style="color:#10b981;">● 正常 (已具备 RT，支持自动续期)</span>' : '<span style="color:#eab308;">无 RT (仅 Access Token)</span>';
-    }
-
-    // 渲染配额
-    if (data.active_quota) {
-      renderCodexQuota(data.active_quota);
-    }
-
-    const profiles = data.profiles || [];
-    const countEl = document.getElementById('codexMatrixCount');
-    if (countEl) countEl.textContent = `共 ${profiles.length} 个预设`;
-
-    // 动态渲染一键切换卡片区域（带快速排序与删除）
-    const quickList = document.getElementById('codexQuickSwitchList');
-    if (quickList) {
-      if (profiles.length === 0) {
-        quickList.innerHTML = `
-          <div style="font-size:13px;opacity:0.6;padding:16px;text-align:center;">
-            暂无已存账号预设。<br>点击右上角「<strong>存当前登录为预设</strong>」或「<strong>添加预设账号</strong>」即可开始使用。
-          </div>
-        `;
-      } else {
-        quickList.innerHTML = profiles.map((p, i) => {
-          const info = p.info || {};
-          const isAct = p.is_active;
-          const emailText = info.email && info.email !== '未知邮箱' ? info.email : (p.id || '');
-          const quotaPill = (isAct && _lastCodexQuota && _lastCodexQuota.ok && _lastCodexQuota.primary_window)
-            ? `<span style="font-size:10.5px;background:rgba(16,185,129,0.2);color:#10b981;padding:1px 6px;border-radius:4px;flex-shrink:0;">5h剩 ${100 - (_lastCodexQuota.primary_window.used_percent || 0)}%</span>`
-            : '';
-          return `
-            <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 12px;background:${isAct ? 'rgba(51,156,255,0.12)' : 'rgba(255,255,255,0.04)'};border:1px solid ${isAct ? 'rgba(51,156,255,0.35)' : 'rgba(255,255,255,0.1)'};border-radius:8px;transition:all 0.15s;" onmouseover="if(!${isAct}){this.style.borderColor='rgba(51,156,255,0.5)';this.style.background='rgba(51,156,255,0.06)'}" onmouseout="if(!${isAct}){this.style.borderColor='rgba(255,255,255,0.1)';this.style.background='rgba(255,255,255,0.04)'}">
-              <div style="display:flex;align-items:center;gap:10px;cursor:pointer;flex:1;min-width:0;" onclick="${isAct ? '' : `window.switchCodexTo('${p.id}')`}">
-                <i class="ph ${isAct ? 'ph-user-check' : 'ph-user'}" style="color:${isAct ? '#339cff' : 'inherit'};font-size:18px;flex-shrink:0;"></i>
-                <div style="display:flex;flex-direction:column;min-width:0;">
-                  <div style="display:flex;align-items:center;gap:6px;">
-                    <strong style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.name)}</strong>
-                    ${isAct ? '<span style="font-size:10.5px;opacity:0.85;background:rgba(51,156,255,0.25);color:#339cff;padding:1px 6px;border-radius:4px;flex-shrink:0;">当前使用中</span>' : ''}
-                    ${quotaPill}
-                  </div>
-                  <span style="font-size:11.5px;opacity:0.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(emailText)}</span>
-                </div>
-              </div>
-              <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;margin-left:8px;">
-                ${isAct ? '' : `<button class="btn-ghost sm" onclick="window.switchCodexTo('${p.id}')" title="一键切换到此账号"><i class="ph ph-lightning"></i> 切换</button>`}
-                <button class="btn-ghost sm" onclick="event.stopPropagation();window.moveCodexProfile('${p.id}', 'up')" title="上移排序" ${i === 0 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-caret-up"></i></button>
-                <button class="btn-ghost sm" onclick="event.stopPropagation();window.moveCodexProfile('${p.id}', 'down')" title="下移排序" ${i === profiles.length - 1 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-caret-down"></i></button>
-                <button class="btn-ghost sm" style="color:#ef4444;" onclick="event.stopPropagation();window.deleteCodexProfile('${p.id}', '${encodeURIComponent(p.name)}')" title="从矩阵删除此账号"><i class="ph ph-trash"></i></button>
-              </div>
-            </div>
-          `;
-        }).join('');
-      }
-    }
-
-    // 动态渲染已登记账号列表表格（支持拖拽排序 + 上下置顶按钮 + 编辑/删除/续期）
-    const tbody = document.getElementById('codexProfilesBody');
-    if (tbody) {
-      if (profiles.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" style="padding:16px;text-align:center;opacity:0.6;">暂无已登记账号预设，点击右上角即可添加</td></tr>';
-      } else {
-        tbody.innerHTML = profiles.map((p, i) => {
-          const info = p.info || {};
-          const isAct = p.is_active;
-          const statusBadge = isAct
-            ? '<span style="background:rgba(16,185,129,0.2);color:#10b981;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;">当前使用</span>'
-            : '<span style="background:rgba(255,255,255,0.06);opacity:0.6;padding:2px 8px;border-radius:999px;font-size:11px;">备用</span>';
-          let expText = '--';
-          if (info.exp_minutes != null) {
-            expText = info.exp_minutes > 0 ? `剩 ${info.exp_minutes} 分钟` : `<span style="color:#ef4444;">已过期</span>`;
-          }
-          if (info.has_refresh) {
-            expText += ' <span style="color:#10b981;font-size:10.5px;">(有RT)</span>';
-          }
-          const emailDisplay = info.email && info.email !== '未知邮箱' ? info.email : '--';
-          const accIdDisplay = info.account_id && info.account_id !== '未知ID'
-            ? (info.account_id.length > 13 ? info.account_id.slice(0, 13) + '...' : info.account_id)
-            : '--';
-
-          return `
-            <tr draggable="true" data-profile-id="${p.id}" style="border-bottom:1px solid rgba(255,255,255,0.04);background:${isAct ? 'rgba(51,156,255,0.04)' : 'transparent'};transition:background 0.15s;">
-              <td style="padding:10px;white-space:nowrap;">
-                <span style="cursor:grab;display:inline-flex;align-items:center;padding:2px;opacity:0.6;margin-right:4px;" title="按住拖拽排序"><i class="ph ph-dots-six-vertical" style="font-size:15px;"></i></span>
-                <button class="btn-ghost sm" onclick="window.moveCodexProfile('${p.id}', 'up')" title="上移" ${i === 0 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-arrow-up"></i></button>
-                <button class="btn-ghost sm" onclick="window.moveCodexProfile('${p.id}', 'down')" title="下移" ${i === profiles.length - 1 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-arrow-down"></i></button>
-                <button class="btn-ghost sm" onclick="window.moveCodexProfile('${p.id}', 'top')" title="置顶" ${i === 0 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-arrow-fat-line-up"></i></button>
-              </td>
-              <td style="padding:10px;">${statusBadge}</td>
-              <td style="padding:10px;font-weight:600;">${escapeHtml(p.name || p.id)}</td>
-              <td style="padding:10px;">${escapeHtml(emailDisplay)}</td>
-              <td style="padding:10px;"><code style="font-size:11px;opacity:0.8;">${escapeHtml(accIdDisplay)}</code></td>
-              <td style="padding:10px;">${expText}</td>
-              <td style="padding:10px;text-align:right;white-space:nowrap;">
-                ${isAct ? '<span style="font-size:12px;opacity:0.5;margin-right:8px;">生效中</span>' : `<button class="btn-ghost sm" onclick="window.switchCodexTo('${p.id}')" style="margin-right:6px;"><i class="ph ph-lightning"></i> 切换</button>`}
-                ${info.has_refresh ? `<button class="btn-ghost sm" onclick="window.refreshCodexToken('${p.id}')" title="用 RT 换取最新 Token" style="margin-right:6px;"><i class="ph ph-arrows-clockwise"></i> 续期</button>` : ''}
-                <button class="btn-ghost sm" onclick="window.openCodexModalById('${p.id}')" title="编辑预设" style="margin-right:6px;"><i class="ph ph-note-pencil"></i> 编辑</button>
-                <button class="btn-ghost sm" style="color:#ef4444;" onclick="window.deleteCodexProfile('${p.id}', '${encodeURIComponent(p.name)}')"><i class="ph ph-trash"></i> 删除</button>
-              </td>
-            </tr>
-          `;
-        }).join('');
-        initCodexTableDragAndDrop(tbody);
-      }
-    }
-  }
-
-  function initCodexTableDragAndDrop(tbody) {
-    let draggedRow = null;
-    const rows = tbody.querySelectorAll('tr[draggable="true"]');
-    rows.forEach(row => {
-      row.addEventListener('dragstart', (e) => {
-        draggedRow = row;
-        e.dataTransfer.effectAllowed = 'move';
-        e.dataTransfer.setData('text/plain', row.getAttribute('data-profile-id') || '');
-        row.style.opacity = '0.4';
-      });
-      row.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
-        row.style.outline = '2px dashed #339cff';
-      });
-      row.addEventListener('dragleave', () => {
-        row.style.outline = '';
-      });
-      row.addEventListener('drop', (e) => {
-        e.preventDefault();
-        row.style.outline = '';
-        if (draggedRow && draggedRow !== row) {
-          const allRows = Array.from(tbody.querySelectorAll('tr[draggable="true"]'));
-          const fromIdx = allRows.indexOf(draggedRow);
-          const toIdx = allRows.indexOf(row);
-          if (fromIdx > -1 && toIdx > -1) {
-            const profileIds = allRows.map(r => r.getAttribute('data-profile-id'));
-            const movedId = profileIds.splice(fromIdx, 1)[0];
-            profileIds.splice(toIdx, 0, movedId);
-            window.reorderCodexProfiles(profileIds);
-          }
-        }
-      });
-      row.addEventListener('dragend', () => {
-        row.style.opacity = '1';
-        rows.forEach(r => r.style.outline = '');
-        draggedRow = null;
-      });
-    });
-  }
-
-  window.switchCodexTo = async function(target) {
-    const resEl = document.getElementById('codexSwitchResult');
-    if (resEl) resEl.innerHTML = '<span style="color:#339cff;"><i class="ph ph-spinner ph-spin"></i> 正在安全切换并重启客户端...</span>';
-    try {
-      const resp = await fetch('/api/codex/switch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target })
-      });
-      const ret = await resp.json();
-      if (ret.ok) {
-        if (resEl) resEl.innerHTML = `<span style="color:#10b981;"><i class="ph ph-check-circle"></i> ${ret.message}</span>`;
-        fetchCodexStatus();
-      } else {
-        if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 切换失败: ${ret.error || '未知错误'}</span>`;
-      }
-    } catch (e) {
-      if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 切换请求异常: ${e.message}</span>`;
-    }
-  };
+  // OpenAI (Codex) 专区已拆分至 webui/codex_zone.js
 
   // ==========================================
   // Antigravity 专区与账号矩阵切换器 (Antigravity Switcher)
@@ -9318,7 +8569,39 @@
     if (!initAntigravityPage._done) {
       initAntigravityPage._done = true;
       const btnRefresh = document.getElementById('btnAgRefresh');
-      if (btnRefresh) btnRefresh.addEventListener('click', () => fetchAntigravityStatus());
+      if (btnRefresh) btnRefresh.addEventListener('click', () => fetchAntigravityStatus(true));
+
+      const btnRefreshAll = document.getElementById('btnAgRefreshAllQuotas');
+      if (btnRefreshAll) btnRefreshAll.addEventListener('click', () => refreshAllAgQuotas());
+
+      const btnViewCards = document.getElementById('btnAgViewCards');
+      const btnViewTable = document.getElementById('btnAgViewTable');
+      if (btnViewCards && btnViewTable) {
+        btnViewCards.addEventListener('click', () => switchAgView('cards'));
+        btnViewTable.addEventListener('click', () => switchAgView('table'));
+      }
+
+      const searchInput = document.getElementById('agSearchInput');
+      if (searchInput) {
+        searchInput.addEventListener('input', (e) => {
+          _agSearchFilter = (e.target.value || '').trim().toLowerCase();
+          if (_lastAgStatus) renderAntigravityMatrix(_lastAgStatus);
+        });
+      }
+
+      const activeEmailEl = document.getElementById('agActiveEmail');
+      if (activeEmailEl) {
+        activeEmailEl.style.cursor = 'pointer';
+        activeEmailEl.addEventListener('click', () => {
+          const email = activeEmailEl.textContent.trim();
+          if (email && email !== '未登录' && email !== '读取中…') {
+            navigator.clipboard.writeText(email).catch(() => {});
+            const old = activeEmailEl.textContent;
+            activeEmailEl.textContent = '已复制邮箱！';
+            setTimeout(() => { activeEmailEl.textContent = old; }, 1500);
+          }
+        });
+      }
 
       const btnSaveCurrent = document.getElementById('btnAgSaveCurrent');
       if (btnSaveCurrent) btnSaveCurrent.addEventListener('click', () => window.saveCurrentAgPrompt());
@@ -9760,17 +9043,116 @@
     }
   };
 
-  async function fetchAntigravityStatus() {
+  let _agCurrentView = 'cards'; // 'cards' | 'table'
+  let _agSearchFilter = '';
+
+  function formatAgResetTime(isoStr, resetEpoch, pct) {
+    if (pct === 100 || (!isoStr && !resetEpoch)) {
+      return '<span class="ag-reset-pill ready"><i class="ph ph-check-circle"></i> 100% 满血就绪</span>';
+    }
+    let targetTs = resetEpoch ? resetEpoch * 1000 : (isoStr ? new Date(isoStr).getTime() : 0);
+    if (!targetTs || isNaN(targetTs)) {
+      return '<span class="ag-reset-pill">重置时间: 未知</span>';
+    }
+    const now = Date.now();
+    const diffMs = targetTs - now;
+    const d = new Date(targetTs);
+    const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    const dateStr = (d.getMonth() + 1) + '-' + d.getDate();
+
+    if (diffMs <= 0) {
+      return '<span class="ag-reset-pill ready"><i class="ph ph-check-circle"></i> 额度重置已就绪</span>';
+    }
+
+    const totalMin = Math.round(diffMs / 60000);
+    const hours = Math.floor(totalMin / 60);
+    const mins = totalMin % 60;
+    const days = Math.floor(hours / 24);
+    const remainHours = hours % 24;
+
+    const isExhausted = (pct != null && pct <= 0.1);
+    const pillCls = isExhausted ? 'cooldown' : (totalMin < 60 ? 'warning' : '');
+
+    if (days >= 1) {
+      return `<span class="ag-reset-pill ${pillCls}" title="重置时刻: ${dateStr} ${timeStr}"><i class="ph ph-calendar"></i> ${days}天${remainHours}h后重置 (${dateStr})</span>`;
+    }
+    if (hours >= 1) {
+      return `<span class="ag-reset-pill ${pillCls}" title="重置时刻: ${timeStr}"><i class="ph ph-timer"></i> 约 ${hours}h${mins > 0 ? mins + 'm' : ''}后重置 (${timeStr})</span>`;
+    }
+    return `<span class="ag-reset-pill ${pillCls}" title="重置时刻: ${timeStr}"><i class="ph ph-hourglass-medium"></i> ${mins} 分钟后重置 (${timeStr})</span>`;
+  }
+
+  function switchAgView(view) {
+    _agCurrentView = view;
+    const btnCards = document.getElementById('btnAgViewCards');
+    const btnTable = document.getElementById('btnAgViewTable');
+    const cardsEl = document.getElementById('agCardsView');
+    const tableEl = document.getElementById('agTableView');
+    if (btnCards) btnCards.classList.toggle('is-active', view === 'cards');
+    if (btnTable) btnTable.classList.toggle('is-active', view === 'table');
+    if (cardsEl) cardsEl.style.display = view === 'cards' ? 'grid' : 'none';
+    if (tableEl) tableEl.style.display = view === 'table' ? 'block' : 'none';
+  }
+
+  async function fetchAntigravityStatus(force = false) {
+    const btnRefresh = document.getElementById('btnAgRefresh');
+    const refreshIco = btnRefresh ? btnRefresh.querySelector('i') : null;
+    if (refreshIco) refreshIco.classList.add('ph-spin');
     try {
-      const res = await fetch('/api/antigravity/status');
+      const url = force ? '/api/antigravity/status?force=1' : '/api/antigravity/status';
+      const res = await fetch(url);
       if (!res.ok) return;
       const data = await res.json();
       _lastAgStatus = data;
       renderAntigravityStatus(data);
     } catch (e) {
       console.error('fetchAntigravityStatus error:', e);
+    } finally {
+      if (refreshIco) refreshIco.classList.remove('ph-spin');
     }
   }
+
+  async function refreshAllAgQuotas() {
+    const btn = document.getElementById('btnAgRefreshAllQuotas');
+    const btnIco = btn ? btn.querySelector('i') : null;
+    if (btnIco) btnIco.classList.add('ph-spin');
+    const resEl = document.getElementById('agSwitchResult');
+    if (resEl) resEl.innerHTML = '<span style="color:#38bdf8;"><i class="ph ph-spinner ph-spin"></i> 正在向 Google 官方端点并行刷新全部账号实时配额…</span>';
+    try {
+      const res = await fetch('/api/antigravity/status?force=1');
+      if (res.ok) {
+        const data = await res.json();
+        _lastAgStatus = data;
+        renderAntigravityStatus(data);
+        if (resEl) resEl.innerHTML = '<span style="color:#10b981;"><i class="ph ph-check-circle"></i> 全部账号实时配额与重置时间已刷新</span>';
+        setTimeout(() => { if (resEl) resEl.innerHTML = ''; }, 3000);
+      }
+    } catch (e) {
+      if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 刷新失败: ${e.message}</span>`;
+    } finally {
+      if (btnIco) btnIco.classList.remove('ph-spin');
+    }
+  }
+
+  window.refreshSingleAgQuota = async function(profileId) {
+    const resEl = document.getElementById('agSwitchResult');
+    if (resEl) resEl.innerHTML = `<span style="color:#38bdf8;"><i class="ph ph-spinner ph-spin"></i> 正在刷新指定账号实时配额…</span>`;
+    try {
+      const res = await fetch(`/api/antigravity/quota?id=${encodeURIComponent(profileId)}&force=1`);
+      if (res.ok) {
+        const quotaData = await res.json();
+        if (_lastAgStatus && _lastAgStatus.profiles) {
+          const target = _lastAgStatus.profiles.find(p => p.id === profileId);
+          if (target) target.quota = quotaData;
+          renderAntigravityStatus(_lastAgStatus);
+        }
+        if (resEl) resEl.innerHTML = '<span style="color:#10b981;"><i class="ph ph-check-circle"></i> 账号配额已更新</span>';
+        setTimeout(() => { if (resEl) resEl.innerHTML = ''; }, 2500);
+      }
+    } catch (e) {
+      if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 刷新失败: ${e.message}</span>`;
+    }
+  };
 
   function renderAntigravityStatus(data) {
     if (!data || !data.ok) return;
@@ -9778,14 +9160,20 @@
     const emailEl = document.getElementById('agActiveEmail');
     const authMethodEl = document.getElementById('agActiveAuthMethod');
     const expEl = document.getElementById('agActiveTokenExp');
-    const refEl = document.getElementById('agActiveRefresh');
     const badgeEl = document.getElementById('agActiveBadge');
     const procBadgeEl = document.getElementById('agProcessBadge');
+    const pulseDot = document.getElementById('agPulseDot');
+    const quotaBadge = document.getElementById('agQuotaStatusBadge');
+    const poolBadge = document.getElementById('agPoolHealthBadge');
 
     const hasActiveLogin = act.email && act.email !== '未登录' && act.email !== '未知邮箱';
 
+    if (pulseDot) {
+      pulseDot.className = 'hud-pulse-dot' + (act.process_running ? '' : ' offline');
+    }
+
     if (emailEl) emailEl.textContent = hasActiveLogin ? act.email : '未登录';
-    if (authMethodEl) authMethodEl.textContent = act.auth_method || 'consumer';
+    if (authMethodEl) authMethodEl.textContent = act.auth_method === 'consumer' ? 'Google AI Pro' : (act.auth_method || 'Pro');
 
     if (badgeEl) {
       if (hasActiveLogin) {
@@ -9810,9 +9198,9 @@
     if (expEl) {
       if (act.has_refresh) {
         if (act.exp_minutes != null && act.exp_minutes > 0) {
-          expEl.innerHTML = `<span style="color:#10b981;">长期有效 <span style="opacity:0.8;font-size:12.5px;">(当前 60m 会话令牌剩 ${act.exp_minutes} 分钟 · RT 自动轮换)</span></span>`;
+          expEl.innerHTML = `<span style="color:#10b981;">长期有效 <span style="opacity:0.8;font-size:11.5px;">(令牌剩 ${act.exp_minutes}m · 1// RT 自动续期)</span></span>`;
         } else {
-          expEl.innerHTML = `<span style="color:#10b981;">长期有效 <span style="opacity:0.8;font-size:12.5px;">(RT 待命 · 请求时自动换新 60m 会话令牌)</span></span>`;
+          expEl.innerHTML = `<span style="color:#10b981;">长期有效 <span style="opacity:0.8;font-size:11.5px;">(1// RT 待命自动轮换)</span></span>`;
         }
       } else if (act.exp_minutes != null) {
         if (act.exp_minutes > 0) {
@@ -9825,50 +9213,257 @@
       }
     }
 
-    if (refEl) {
-      refEl.innerHTML = act.has_refresh
-        ? '<span style="color:#10b981;">● 正常 (已具备 1// RT，支持静默续期)</span>'
-        : '<span style="color:#eab308;">无 RT (仅 Access Token)</span>';
+    const profiles = data.profiles || [];
+
+    // 活跃账号配额指标更新到顶部控制台卡片
+    const activeQuota = data.active_quota || (profiles.find(p => p.is_active) || {}).quota || {};
+    const actSum = (activeQuota && activeQuota.summary) || {};
+
+    const act5hPctEl = document.getElementById('agActive5hPct');
+    const act5hBarEl = document.getElementById('agActive5hBar');
+    const act5hBadgeEl = document.getElementById('agActive5hBadge');
+    const act5hResetEl = document.getElementById('agActive5hReset');
+
+    if (act5hPctEl) {
+      if (actSum.gemini_5h_pct != null) {
+        const p5h = actSum.gemini_5h_pct;
+        act5hPctEl.textContent = p5h + '%';
+        const color = p5h <= 0 ? '#ef4444' : (p5h < 25 ? '#f59e0b' : '#10b981');
+        act5hPctEl.style.color = color;
+        if (act5hBarEl) {
+          act5hBarEl.style.width = p5h + '%';
+          act5hBarEl.style.background = color;
+        }
+        if (act5hBadgeEl) {
+          act5hBadgeEl.innerHTML = formatAgResetTime(actSum.gemini_5h_reset, actSum.gemini_5h_reset_epoch, p5h);
+        }
+        if (act5hResetEl) {
+          if (actSum.gemini_5h_reset) {
+            const d = new Date(actSum.gemini_5h_reset);
+            act5hResetEl.textContent = '重置时刻: ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+          } else {
+            act5hResetEl.textContent = '平滑全局并发分配 · 满血';
+          }
+        }
+      } else {
+        act5hPctEl.textContent = '--%';
+        act5hPctEl.style.color = 'inherit';
+        if (act5hBarEl) act5hBarEl.style.width = '0%';
+        if (act5hBadgeEl) act5hBadgeEl.innerHTML = '--';
+        if (act5hResetEl) act5hResetEl.textContent = '重置时刻: --';
+      }
     }
 
-    // 渲染实时配额 HUD
-    renderAntigravityQuota(data.quota, act.process_running);
+    const actWkPctEl = document.getElementById('agActiveWeeklyPct');
+    const actWkBarEl = document.getElementById('agActiveWeeklyBar');
+    const actWkBadgeEl = document.getElementById('agActiveWeeklyBadge');
+    const actWkResetEl = document.getElementById('agActiveWeeklyReset');
 
+    if (actWkPctEl) {
+      if (actSum.gemini_weekly_pct != null) {
+        const pWk = actSum.gemini_weekly_pct;
+        actWkPctEl.textContent = pWk + '%';
+        if (actWkBarEl) {
+          actWkBarEl.style.width = pWk + '%';
+          actWkBarEl.style.background = '#38bdf8';
+        }
+        if (actWkBadgeEl) {
+          actWkBadgeEl.innerHTML = formatAgResetTime(actSum.gemini_weekly_reset, actSum.gemini_weekly_reset_epoch, pWk);
+        }
+        if (actWkResetEl) {
+          if (actSum.gemini_weekly_reset) {
+            const d = new Date(actSum.gemini_weekly_reset);
+            actWkResetEl.textContent = '重置日期: ' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+          } else {
+            actWkResetEl.textContent = '每周阶梯周期限额';
+          }
+        }
+      } else {
+        actWkPctEl.textContent = '--%';
+        if (actWkBarEl) actWkBarEl.style.width = '0%';
+        if (actWkBadgeEl) actWkBadgeEl.innerHTML = '--';
+        if (actWkResetEl) actWkResetEl.textContent = '重置日期: --';
+      }
+    }
+
+    // 统计号池健康度
+    let readyCount = 0;
+    let cdCount = 0;
+    profiles.forEach(p => {
+      const q = p.quota && p.quota.summary;
+      if (q && q.gemini_5h_pct != null) {
+        if (q.gemini_5h_pct > 0.1) readyCount++;
+        else cdCount++;
+      } else {
+        readyCount++;
+      }
+    });
+
+    const poolSummaryEl = document.getElementById('agPoolReadySummary');
+    const poolBarEl = document.getElementById('agPoolReadyBar');
+    const poolDescEl = document.getElementById('agPoolReadyDesc');
+
+    if (poolSummaryEl) {
+      poolSummaryEl.innerHTML = `${readyCount} / ${profiles.length} <span class="qc-unit">可用</span>`;
+    }
+    if (poolBarEl) {
+      const ratio = profiles.length > 0 ? (readyCount / profiles.length) * 100 : 0;
+      poolBarEl.style.width = ratio + '%';
+      poolBarEl.style.background = cdCount > 0 ? '#f59e0b' : '#a855f7';
+    }
+    if (poolDescEl) {
+      if (cdCount > 0) {
+        poolDescEl.innerHTML = `<span style="color:#f59e0b;">● ${cdCount} 个账号 5h 耗尽等待解禁</span>`;
+      } else {
+        poolDescEl.textContent = '全号池 5h 额度充裕就绪';
+      }
+    }
+    if (poolBadge) {
+      poolBadge.textContent = `号池: ${readyCount}/${profiles.length} 可用${cdCount > 0 ? ` (${cdCount} CD)` : ''}`;
+      poolBadge.className = 'hud-badge ' + (cdCount > 0 ? 'warn' : 'online');
+    }
+    if (quotaBadge) {
+      quotaBadge.textContent = '配额探针直连';
+      quotaBadge.className = 'hud-badge online';
+    }
+
+    renderAntigravityMatrix(data);
+  }
+
+  function renderAntigravityMatrix(data) {
     const profiles = data.profiles || [];
     const countEl = document.getElementById('agMatrixCount');
-    if (countEl) countEl.textContent = `共 ${profiles.length} 个预设`;
+    const cardsContainer = document.getElementById('agCardsView');
+    const tbody = document.getElementById('agProfilesBody');
 
-    // 渲染一键快速切换卡片
-    const quickList = document.getElementById('agQuickSwitchList');
-    if (quickList) {
-      if (profiles.length === 0) {
-        quickList.innerHTML = `
-          <div style="font-size:13px;opacity:0.6;padding:16px;text-align:center;">
-            暂无已存账号预设。<br>点击右上角「<strong>存当前登录为预设</strong>」或「<strong>添加预设账号</strong>」即可开始使用。
+    const filter = (_agSearchFilter || '').toLowerCase();
+    const filtered = profiles.filter(p => {
+      if (!filter) return true;
+      const name = (p.name || '').toLowerCase();
+      const email = ((p.info && p.info.email) || p.email || '').toLowerCase();
+      const notes = (p.notes || '').toLowerCase();
+      return name.includes(filter) || email.includes(filter) || notes.includes(filter);
+    });
+
+    if (countEl) {
+      countEl.textContent = filter ? `匹配 ${filtered.length} / 共 ${profiles.length} 个账号` : `共 ${profiles.length} 个预设`;
+    }
+
+    // 1. 渲染卡片网格 (#agCardsView)
+    if (cardsContainer) {
+      if (filtered.length === 0) {
+        cardsContainer.innerHTML = `
+          <div style="font-size:13px;opacity:0.6;padding:28px;text-align:center;grid-column:1/-1;">
+            ${profiles.length === 0 ? '暂无已存账号预设。<br>点击上方「<strong>存当前登录为预设</strong>」或「<strong>添加预设账号</strong>」即可开始使用。' : '未找到符合条件的账号预设。'}
           </div>
         `;
       } else {
-        quickList.innerHTML = profiles.map((p, i) => {
+        cardsContainer.innerHTML = filtered.map((p, i) => {
           const info = p.info || {};
           const isAct = p.is_active;
-          const emailText = info.email && info.email !== '未知邮箱' ? info.email : (p.email || p.id || '');
+          const emailText = info.email && info.email !== '未知邮箱' ? info.email : (p.email || p.id || '--');
+          const q = (p.quota && p.quota.summary) || {};
+
+          const g5h = q.gemini_5h_pct;
+          const gWk = q.gemini_weekly_pct;
+          const tp5h = q.tp_5h_pct;
+          const tpWk = q.tp_weekly_pct;
+
+          const isCooldown = (g5h != null && g5h <= 0.1);
+          const g5hColor = isCooldown ? '#ef4444' : (g5h < 25 ? '#f59e0b' : '#10b981');
+
+          let statusBadge = '';
+          if (isAct) {
+            statusBadge = '<span class="ag-badge active"><i class="ph ph-check-circle"></i> 当前在用</span>';
+          } else if (isCooldown) {
+            statusBadge = '<span class="ag-badge cooldown"><i class="ph ph-hourglass-medium"></i> 5h CD中</span>';
+          } else if (g5h != null && g5h >= 95) {
+            statusBadge = '<span class="ag-badge ready"><i class="ph ph-lightning"></i> 满血就绪</span>';
+          } else {
+            statusBadge = '<span class="ag-badge standby">备用</span>';
+          }
+
+          const rtBadge = info.has_refresh
+            ? '<span class="ag-badge token-rt" title="已具备 1// 长期刷新令牌"><i class="ph ph-arrows-clockwise"></i> 1// RT</span>'
+            : '<span class="ag-badge token-warn" title="无刷新令牌，仅短期会话"><i class="ph ph-warning"></i> 无 RT</span>';
+
+          const resetPill5h = formatAgResetTime(q.gemini_5h_reset, q.gemini_5h_reset_epoch, g5h);
+          const resetPillWk = formatAgResetTime(q.gemini_weekly_reset, q.gemini_weekly_reset_epoch, gWk);
+
+          const updateTimeStr = (p.quota && p.quota.updated_at_local) || '--:--';
+
           return `
-            <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 12px;background:${isAct ? 'rgba(56,189,248,0.12)' : 'rgba(255,255,255,0.04)'};border:1px solid ${isAct ? 'rgba(56,189,248,0.35)' : 'rgba(255,255,255,0.1)'};border-radius:8px;transition:all 0.15s;" onmouseover="if(!${isAct}){this.style.borderColor='rgba(56,189,248,0.5)';this.style.background='rgba(56,189,248,0.06)'}" onmouseout="if(!${isAct}){this.style.borderColor='rgba(255,255,255,0.1)';this.style.background='rgba(255,255,255,0.04)'}">
-              <div style="display:flex;align-items:center;gap:10px;cursor:pointer;flex:1;min-width:0;" onclick="${isAct ? '' : `window.switchAntigravityTo('${p.id}')`}">
-                <i class="ph ${isAct ? 'ph-user-check' : 'ph-user'}" style="color:${isAct ? '#38bdf8' : 'inherit'};font-size:18px;flex-shrink:0;"></i>
-                <div style="display:flex;flex-direction:column;min-width:0;">
-                  <div style="display:flex;align-items:center;gap:6px;">
-                    <strong style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(p.name)}</strong>
-                    ${isAct ? '<span style="font-size:10.5px;opacity:0.85;background:rgba(56,189,248,0.25);color:#38bdf8;padding:1px 6px;border-radius:4px;flex-shrink:0;">使用中</span>' : ''}
+            <div class="ag-account-card ${isAct ? 'is-active' : ''} ${isCooldown ? 'is-cooldown' : ''}" data-profile-id="${p.id}">
+              <div class="ag-card-head">
+                <span class="ag-card-id-badge">${i + 1}</span>
+                <div class="ag-card-user-info">
+                  <div class="ag-card-name-row">
+                    <strong class="ag-card-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</strong>
                   </div>
-                  <span style="font-size:11.5px;opacity:0.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(emailText)}</span>
+                  <div class="ag-card-email" onclick="navigator.clipboard.writeText('${escapeHtml(emailText)}')" title="点击复制邮箱">
+                    <i class="ph ph-envelope-simple" style="font-size:12px;"></i>
+                    <span>${escapeHtml(emailText)}</span>
+                  </div>
+                </div>
+                <div class="ag-card-badges">
+                  ${statusBadge}
+                  ${rtBadge}
                 </div>
               </div>
-              <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;margin-left:8px;">
-                ${isAct ? '' : `<button class="btn-ghost sm" onclick="window.switchAntigravityTo('${p.id}')" title="一键切换到此账号"><i class="ph ph-lightning"></i> 切换</button>`}
-                <button class="btn-ghost sm" onclick="event.stopPropagation();window.moveAgProfile('${p.id}', 'up')" title="上移排序" ${i === 0 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-caret-up"></i></button>
-                <button class="btn-ghost sm" onclick="event.stopPropagation();window.moveAgProfile('${p.id}', 'down')" title="下移排序" ${i === profiles.length - 1 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-caret-down"></i></button>
-                <button class="btn-ghost sm" style="color:#ef4444;" onclick="event.stopPropagation();window.deleteAgProfile('${p.id}', '${encodeURIComponent(p.name)}')" title="从矩阵删除此账号"><i class="ph ph-trash"></i></button>
+
+              <!-- 额度仪表盘 -->
+              <div class="ag-card-quota-box">
+                <!-- Gemini 5h 限额 -->
+                <div class="ag-quota-row">
+                  <div class="ag-quota-header">
+                    <span class="ag-quota-title"><i class="ph ph-lightning" style="color:${g5hColor};font-size:13px;"></i> Gemini 5h 限额</span>
+                    <strong class="ag-quota-pct" style="color:${g5hColor};">${g5h != null ? g5h + '%' : '--'}</strong>
+                  </div>
+                  <div class="ag-quota-bar-bg">
+                    <div class="ag-quota-bar-fill" style="width:${g5h != null ? g5h : 0}%;background:${g5hColor};"></div>
+                  </div>
+                  <div>${resetPill5h}</div>
+                </div>
+
+                <!-- Gemini 周度限额 -->
+                <div class="ag-quota-row">
+                  <div class="ag-quota-header">
+                    <span class="ag-quota-title"><i class="ph ph-calendar" style="color:#38bdf8;font-size:13px;"></i> Gemini 周限额</span>
+                    <strong class="ag-quota-pct" style="color:#38bdf8;">${gWk != null ? gWk + '%' : '--'}</strong>
+                  </div>
+                  <div class="ag-quota-bar-bg">
+                    <div class="ag-quota-bar-fill" style="width:${gWk != null ? gWk : 0}%;background:#38bdf8;"></div>
+                  </div>
+                  <div>${resetPillWk}</div>
+                </div>
+
+                <!-- 3P 模型简报 -->
+                <div class="ag-3p-row">
+                  <span>Claude & GPT (3P):</span>
+                  <div class="ag-3p-chips">
+                    <span class="ag-3p-chip" title="Claude/GPT 5h 限额">5h: ${tp5h != null ? tp5h + '%' : '--'}</span>
+                    <span class="ag-3p-chip" title="Claude/GPT 周限额">周: ${tpWk != null ? tpWk + '%' : '--'}</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 卡片底栏 -->
+              <div class="ag-card-footer">
+                <div class="ag-card-meta">
+                  ${p.notes ? `<span title="${escapeHtml(p.notes)}" style="max-width:110px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"><i class="ph ph-tag" style="font-size:11px;"></i> ${escapeHtml(p.notes)}</span>` : ''}
+                  <span style="opacity:0.65;font-size:10.5px;">更新于 ${updateTimeStr}</span>
+                </div>
+                <div class="ag-card-actions">
+                  ${isAct
+                    ? `<button class="btn-ghost sm is-active-btn" disabled><i class="ph ph-check"></i> 在用</button>`
+                    : `<button class="btn-hud-primary sm" onclick="window.switchAntigravityTo('${p.id}')" title="一键切换到此账号"><i class="ph ph-lightning"></i> 切换</button>`
+                  }
+                  <button class="btn-ghost sm" onclick="window.refreshSingleAgQuota('${p.id}')" title="刷新该号实时配额"><i class="ph ph-arrows-clockwise"></i></button>
+                  <button class="btn-ghost sm" onclick="window.moveAgProfile('${p.id}', 'up')" title="上移" ${i === 0 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-caret-up"></i></button>
+                  <button class="btn-ghost sm" onclick="window.moveAgProfile('${p.id}', 'down')" title="下移" ${i === filtered.length - 1 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-caret-down"></i></button>
+                  <button class="btn-ghost sm" onclick="window.openAgModalById('${p.id}')" title="编辑预设"><i class="ph ph-note-pencil"></i></button>
+                  <button class="btn-ghost sm" style="color:#ef4444;" onclick="window.deleteAgProfile('${p.id}', '${encodeURIComponent(p.name)}')" title="删除预设"><i class="ph ph-trash"></i></button>
+                </div>
               </div>
             </div>
           `;
@@ -9876,46 +9471,90 @@
       }
     }
 
-    // 渲染已登记账号列表表格
-    const tbody = document.getElementById('agProfilesBody');
+    // 2. 渲染详细表格 (#agProfilesBody)
     if (tbody) {
-      if (profiles.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" style="padding:16px;text-align:center;opacity:0.6;">暂无已登记账号预设，点击右上角即可添加</td></tr>';
+      if (filtered.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="10" style="padding:18px;text-align:center;opacity:0.6;">暂无匹配的预设账号</td></tr>';
       } else {
-        tbody.innerHTML = profiles.map((p, i) => {
+        tbody.innerHTML = filtered.map((p, i) => {
           const info = p.info || {};
           const isAct = p.is_active;
+          const q = (p.quota && p.quota.summary) || {};
+
+          const g5h = q.gemini_5h_pct;
+          const gWk = q.gemini_weekly_pct;
+          const tp5h = q.tp_5h_pct;
+          const tpWk = q.tp_weekly_pct;
+
+          const isCooldown = (g5h != null && g5h <= 0.1);
+          const g5hColor = isCooldown ? '#ef4444' : (g5h < 25 ? '#f59e0b' : '#10b981');
+
           const statusBadge = isAct
-            ? '<span style="background:rgba(16,185,129,0.2);color:#10b981;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;">当前使用</span>'
-            : '<span style="background:rgba(255,255,255,0.06);opacity:0.6;padding:2px 8px;border-radius:999px;font-size:11px;">备用</span>';
+            ? '<span class="ag-badge active"><i class="ph ph-check-circle"></i> 在用</span>'
+            : (isCooldown ? '<span class="ag-badge cooldown"><i class="ph ph-hourglass-medium"></i> CD中</span>' : '<span class="ag-badge standby">备用</span>');
+
           let expText = '--';
           if (info.has_refresh) {
             expText = (isAct && info.exp_minutes != null && info.exp_minutes > 0)
-              ? `<span style="color:#10b981;" title="Google OAuth Access Token 每 60 分钟由 1// RT 自动静默续期">长期有效 (轮换剩 ${info.exp_minutes}m)</span>`
-              : `<span style="color:#10b981;" title="已具备 1// 刷新令牌，切换时自动换取最新 60 分钟会话令牌">长期有效 (1// RT 就绪)</span>`;
+              ? `<span style="color:#10b981;">长期 (轮换剩 ${info.exp_minutes}m)</span>`
+              : `<span style="color:#10b981;">长期 (1// RT 就绪)</span>`;
           } else if (info.exp_minutes != null) {
-            expText = info.exp_minutes > 0 ? `<span style="color:#eab308;">短期剩 ${info.exp_minutes} 分钟</span>` : `<span style="color:#ef4444;">已过期 (无 RT)</span>`;
+            expText = info.exp_minutes > 0 ? `<span style="color:#eab308;">短期剩 ${info.exp_minutes}m</span>` : `<span style="color:#ef4444;">已过期</span>`;
           }
+
           const emailDisplay = info.email && info.email !== '未知邮箱' ? info.email : (p.email || '--');
           const notesDisplay = p.notes ? escapeHtml(p.notes) : '<span style="opacity:0.4;">--</span>';
 
+          const resetPill5h = formatAgResetTime(q.gemini_5h_reset, q.gemini_5h_reset_epoch, g5h);
+          const resetPillWk = formatAgResetTime(q.gemini_weekly_reset, q.gemini_weekly_reset_epoch, gWk);
+
           return `
-            <tr draggable="true" data-profile-id="${p.id}" style="border-bottom:1px solid rgba(255,255,255,0.04);background:${isAct ? 'rgba(56,189,248,0.04)' : 'transparent'};transition:background 0.15s;">
-              <td style="padding:10px;white-space:nowrap;">
-                <span style="cursor:grab;display:inline-flex;align-items:center;padding:2px;opacity:0.6;margin-right:4px;" title="按住拖拽排序"><i class="ph ph-dots-six-vertical" style="font-size:15px;"></i></span>
+            <tr draggable="true" data-profile-id="${p.id}" style="border-bottom:1px solid rgba(255,255,255,0.04);background:${isAct ? 'rgba(56,189,248,0.04)' : 'transparent'};">
+              <td style="padding:10px 8px;white-space:nowrap;">
+                <span style="cursor:grab;display:inline-flex;align-items:center;padding:2px;opacity:0.6;margin-right:2px;" title="按住拖拽排序"><i class="ph ph-dots-six-vertical" style="font-size:15px;"></i></span>
                 <button class="btn-ghost sm" onclick="window.moveAgProfile('${p.id}', 'up')" title="上移" ${i === 0 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-arrow-up"></i></button>
-                <button class="btn-ghost sm" onclick="window.moveAgProfile('${p.id}', 'down')" title="下移" ${i === profiles.length - 1 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-arrow-down"></i></button>
+                <button class="btn-ghost sm" onclick="window.moveAgProfile('${p.id}', 'down')" title="下移" ${i === filtered.length - 1 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-arrow-down"></i></button>
                 <button class="btn-ghost sm" onclick="window.moveAgProfile('${p.id}', 'top')" title="置顶" ${i === 0 ? 'disabled style="opacity:0.25;cursor:not-allowed;"' : ''}><i class="ph ph-arrow-fat-line-up"></i></button>
               </td>
-              <td style="padding:10px;">${statusBadge}</td>
-              <td style="padding:10px;font-weight:600;">${escapeHtml(p.name || p.id)}</td>
-              <td style="padding:10px;">${escapeHtml(emailDisplay)}</td>
-              <td style="padding:10px;">${expText}</td>
-              <td style="padding:10px;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${notesDisplay}</td>
-              <td style="padding:10px;text-align:right;white-space:nowrap;">
-                ${isAct ? '<span style="font-size:12px;opacity:0.5;margin-right:8px;">生效中</span>' : `<button class="btn-ghost sm" onclick="window.switchAntigravityTo('${p.id}')" style="margin-right:6px;"><i class="ph ph-lightning"></i> 切换</button>`}
-                <button class="btn-ghost sm" onclick="window.openAgModalById('${p.id}')" title="编辑预设" style="margin-right:6px;"><i class="ph ph-note-pencil"></i> 编辑</button>
-                <button class="btn-ghost sm" style="color:#ef4444;" onclick="window.deleteAgProfile('${p.id}', '${encodeURIComponent(p.name)}')"><i class="ph ph-trash"></i> 删除</button>
+              <td style="padding:10px 8px;">${statusBadge}</td>
+              <td style="padding:10px 8px;font-weight:600;">${escapeHtml(p.name || p.id)}</td>
+              <td style="padding:10px 8px;font-size:12px;">${escapeHtml(emailDisplay)}</td>
+              <td style="padding:10px 8px;">
+                <div class="ag-tbl-meter">
+                  <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;">
+                    <span style="color:${g5hColor};font-weight:700;">${g5h != null ? g5h + '%' : '--'}</span>
+                  </div>
+                  <div class="ag-quota-bar-bg" style="height:5px;">
+                    <div class="ag-quota-bar-fill" style="width:${g5h != null ? g5h : 0}%;background:${g5hColor};"></div>
+                  </div>
+                  <div>${resetPill5h}</div>
+                </div>
+              </td>
+              <td style="padding:10px 8px;">
+                <div class="ag-tbl-meter">
+                  <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;">
+                    <span style="color:#38bdf8;font-weight:700;">${gWk != null ? gWk + '%' : '--'}</span>
+                  </div>
+                  <div class="ag-quota-bar-bg" style="height:5px;">
+                    <div class="ag-quota-bar-fill" style="width:${gWk != null ? gWk : 0}%;background:#38bdf8;"></div>
+                  </div>
+                  <div>${resetPillWk}</div>
+                </div>
+              </td>
+              <td style="padding:10px 8px;font-size:11.5px;">
+                <div>5h: <strong>${tp5h != null ? tp5h + '%' : '--'}</strong></div>
+                <div style="color:var(--tx3);">周: ${tpWk != null ? tpWk + '%' : '--'}</div>
+              </td>
+              <td style="padding:10px 8px;font-size:11.5px;">${expText}</td>
+              <td style="padding:10px 8px;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;">${notesDisplay}</td>
+              <td style="padding:10px 8px;text-align:right;white-space:nowrap;">
+                ${isAct
+                  ? '<span style="font-size:12px;opacity:0.5;margin-right:8px;">生效中</span>'
+                  : `<button class="btn-ghost sm" onclick="window.switchAntigravityTo('${p.id}')" style="margin-right:4px;"><i class="ph ph-lightning"></i> 切换</button>`
+                }
+                <button class="btn-ghost sm" onclick="window.refreshSingleAgQuota('${p.id}')" title="刷新该号配额" style="margin-right:4px;"><i class="ph ph-arrows-clockwise"></i></button>
+                <button class="btn-ghost sm" onclick="window.openAgModalById('${p.id}')" title="编辑预设" style="margin-right:4px;"><i class="ph ph-note-pencil"></i></button>
+                <button class="btn-ghost sm" style="color:#ef4444;" onclick="window.deleteAgProfile('${p.id}', '${encodeURIComponent(p.name)}')"><i class="ph ph-trash"></i></button>
               </td>
             </tr>
           `;
@@ -9923,72 +9562,6 @@
         initAgTableDragAndDrop(tbody);
       }
     }
-  }
-
-  function renderAntigravityQuota(quota, isRunning) {
-    const statusTextEl = document.getElementById('agQuotaStatusText');
-    const grid = document.getElementById('agQuotaBarsGrid');
-    if (!grid) return;
-
-    if (!isRunning) {
-      if (statusTextEl) statusTextEl.innerHTML = '<span style="color:var(--tx2);">IDE 未启动</span>';
-      grid.innerHTML = '<div style="padding:14px;text-align:center;font-size:13px;opacity:0.6;grid-column:1/-1;">Antigravity 客户端未运行，启动客户端后将自动读取官方实时配额</div>';
-      return;
-    }
-
-    if (!quota || !quota.groups || !quota.groups.length) {
-      if (statusTextEl) statusTextEl.innerHTML = '<span style="color:#eab308;">配额服务探活中…</span>';
-      grid.innerHTML = '<div style="padding:14px;text-align:center;font-size:13px;opacity:0.6;grid-column:1/-1;">正在连接 Language Server 配额端点…</div>';
-      return;
-    }
-
-    if (statusTextEl) statusTextEl.innerHTML = '<span style="color:#10b981;">● 实时在线</span>';
-
-    grid.innerHTML = quota.groups.map(g => {
-      const gName = g.displayName || '模型组';
-      const gDesc = g.description || '';
-      const buckets = g.buckets || [];
-
-      const bucketHtmls = buckets.map(b => {
-        const bName = b.displayName || b.bucketId || '限额';
-        const frac = b.remainingFraction != null ? b.remainingFraction : 1.0;
-        const pct = Math.round(frac * 100);
-        let barColor = '#10b981';
-        if (pct < 20) barColor = '#ef4444';
-        else if (pct < 50) barColor = '#f59e0b';
-
-        let resetHint = '';
-        if (b.resetTime) {
-          try {
-            const rDate = new Date(b.resetTime);
-            const diffHours = Math.round((rDate - new Date()) / 3600000);
-            resetHint = diffHours > 0 ? `约 ${diffHours} 小时后重置` : '即将重置';
-          } catch (_) {}
-        }
-
-        return `
-          <div style="margin-top:8px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:4px;">
-              <span><strong>${escapeHtml(bName)}</strong> <span style="opacity:0.65;font-size:11px;">(${escapeHtml(resetHint)})</span></span>
-              <strong style="color:${barColor};font-size:13px;">${pct}%</strong>
-            </div>
-            <div style="background:rgba(255,255,255,0.08);border-radius:999px;height:7px;overflow:hidden;">
-              <div style="background:${barColor};width:${pct}%;height:100%;border-radius:999px;transition:width 0.3s ease;"></div>
-            </div>
-          </div>
-        `;
-      }).join('');
-
-      return `
-        <div style="background:rgba(255,255,255,0.02);border:1px solid var(--border-color, rgba(255,255,255,0.06));border-radius:8px;padding:12px 14px;">
-          <div style="font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:6px;margin-bottom:4px;">
-            <i class="ph ph-sparkle" style="color:#a855f7;"></i> ${escapeHtml(gName)}
-          </div>
-          <div style="font-size:11.5px;opacity:0.65;margin-bottom:8px;">${escapeHtml(gDesc)}</div>
-          ${bucketHtmls}
-        </div>
-      `;
-    }).join('');
   }
 
   function initAgTableDragAndDrop(tbody) {
@@ -10044,7 +9617,7 @@
       const ret = await resp.json();
       if (ret.ok) {
         if (resEl) resEl.innerHTML = `<span style="color:#10b981;"><i class="ph ph-check-circle"></i> ${ret.message}</span>`;
-        fetchAntigravityStatus();
+        fetchAntigravityStatus(true);
       } else {
         if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 切换失败: ${ret.error || '未知错误'}</span>`;
       }
@@ -11819,919 +11392,13 @@
   }
 
 
-  // ============================================================
-  // 磁盘清理 (Disk Cleaner) 前端逻辑
-  // ============================================================
-  let cleanerCands = [];
-  let cleanerCandByUid = {};
-  let cleanerFilter = { risk: 'all', cat: 'all', drive: 'all' };
-  let cleanerSearchText = '';
-  let cleanerDrives = [];
-  let cleanerSelDrives = new Set();
-  let cleanerPollTimer = null;
-  let cleanerCleanTimer = null;
-  let cleanerInitialized = false;
-  let cleanerAiReportText = '';
-  let cleanerAiReportPath = '';
-
-  const cleanerH = n => {
-    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
-    let i = 0;
-    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-    return n.toFixed(1) + ' ' + u[i];
-  };
-
-  function initCleaner() {
-    try {
-      loadCleanerDrives();
-    } catch (e) {
-      console.error('initCleaner loadCleanerDrives error:', e);
-    }
-    if (!cleanerInitialized) {
-      cleanerInitialized = true;
-      const btnScan = document.getElementById('cleanerBtnScan');
-      if (btnScan) btnScan.onclick = startCleanerScan;
-      const btnEmptyRb = document.getElementById('cleanerBtnEmptyRb');
-      if (btnEmptyRb) btnEmptyRb.onclick = emptyCleanerRecycleBin;
-      const btnWinapp2 = document.getElementById('cleanerBtnWinapp2');
-      if (btnWinapp2) btnWinapp2.onclick = openCleanerWinapp2;
-      const btnElevate = document.getElementById('cleanerBtnElevate');
-      if (btnElevate) btnElevate.onclick = cleanerElevate;
-      const btnLaunchNative = document.getElementById('cleanerBtnLaunchNative');
-      if (btnLaunchNative) btnLaunchNative.onclick = () => launchNativeSpaceSniffer();
-      const btnAiReport = document.getElementById('cleanerBtnAiReport');
-      if (btnAiReport) btnAiReport.onclick = openCleanerAiReport;
-      const btnCloseAi = document.getElementById('cleanerBtnCloseAiModal');
-      if (btnCloseAi) btnCloseAi.onclick = closeCleanerAiReport;
-      const btnCopyAi = document.getElementById('cleanerBtnCopyAiMd');
-      if (btnCopyAi) btnCopyAi.onclick = copyCleanerAiReport;
-      const btnDlAi = document.getElementById('cleanerBtnDownloadAiMd');
-      if (btnDlAi) btnDlAi.onclick = downloadCleanerAiReport;
-      const chkAll = document.getElementById('cleanerChkAll');
-      if (chkAll) chkAll.onchange = e => toggleCleanerAll(e.target.checked);
-      const btnSelSafe = document.getElementById('cleanerBtnSelSafe');
-      if (btnSelSafe) btnSelSafe.onclick = () => quickSelectCleaner('safe');
-      const btnSelReview = document.getElementById('cleanerBtnSelReview');
-      if (btnSelReview) btnSelReview.onclick = () => quickSelectCleaner('review');
-      const btnClearSel = document.getElementById('cleanerBtnClearSel');
-      if (btnClearSel) btnClearSel.onclick = clearCleanerSel;
-      const btnPreview = document.getElementById('cleanerBtnPreview');
-      if (btnPreview) btnPreview.onclick = () => doCleanerClean(true);
-      const btnDoClean = document.getElementById('cleanerBtnDoClean');
-      if (btnDoClean) btnDoClean.onclick = () => doCleanerClean(false);
-    }
-    fetch('/api/cleaner/status').then(r => r.json()).then(s => {
-      if (s.has_result) loadCleanerResult();
-      else if (s.scanning) {
-        const box = document.getElementById('cleanerStatusBox');
-        if (box) box.classList.add('show');
-        const empty = document.getElementById('cleanerEmpty');
-        if (empty) empty.style.display = 'none';
-        pollCleanerStatus();
-      }
-    }).catch(() => {});
-  }
-
-  async function loadCleanerDrives(retryCount = 0) {
-    const bar = document.getElementById('cleanerDrives');
-    if (!bar) return;
-    if (!bar.children.length || bar.querySelector('.cleaner-drive-error') || retryCount > 0) {
-      bar.innerHTML = `<div class="cleaner-drive-loading"><div class="cleaner-spinner"></div><span>正在读取本机磁盘信息...</span></div>`;
-    }
-    try {
-      const resp = await fetch('/api/cleaner/drives');
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      const j = await resp.json();
-      cleanerDrives = j.drives || [];
-      if (!cleanerDrives.length) {
-        bar.innerHTML = `<div class="cleaner-drive-error">未检测到可用磁盘，<button type="button" class="btn-ghost sm" onclick="loadCleanerDrives(1)"><i class="ph ph-arrow-counter-clockwise"></i> 刷新</button></div>`;
-        return;
-      }
-      const waBadge = document.getElementById('cleanerWaBadge');
-      if (waBadge) {
-        waBadge.textContent = j.has_winapp2 ? '社区规则库 (已启用)' : '社区规则库 (可更新)';
-      }
-      bar.innerHTML = cleanerDrives.map((d, i) => {
-        const pct = d.used_pct || 0;
-        const cls = pct >= 85 ? 'r' : pct >= 70 ? 'y' : 'g';
-        const adv = d.type !== 3 ? '' :
-          pct >= 85 ? '🔴 很满' : pct >= 70 ? '🟡 偏满' : '🟢 充裕';
-        const isSys = d.drive[0].toUpperCase() === (j.sysdrive || 'C:')[0].toUpperCase();
-        return `<div class="cleaner-drive-card" id="cleanerDrvCard${i}" onclick="toggleCleanerDrive(${i})">
-          <div class="cleaner-drive-head">
-            <span class="cleaner-drive-name">${escapeHtml(d.drive)}</span>
-            ${isSys ? '<span class="cleaner-drive-tag">(系统盘)</span>' : ''}
-          </div>
-          <div class="cleaner-drive-meta">${escapeHtml(d.type_name || '')} · ${escapeHtml(d.label || '本地磁盘')} · 剩 ${cleanerH(d.free)}</div>
-          <div class="cleaner-drive-bar"><div class="cleaner-drive-fill ${cls}" style="width:${pct}%"></div></div>
-          <div class="cleaner-drive-adv"><span>${pct}% 已用</span><span>${adv}</span></div>
-        </div>`;
-      }).join('');
-      cleanerSelDrives.clear();
-      let selectedCount = 0;
-      cleanerDrives.forEach((d, i) => {
-        if (d.type === 3 && d.used_pct >= 70) {
-          toggleCleanerDrive(i, true);
-          selectedCount++;
-        }
-      });
-      if (selectedCount === 0 && cleanerDrives.length > 0) {
-        const sysIdx = cleanerDrives.findIndex(d => d.drive[0].toUpperCase() === (j.sysdrive || 'C:')[0].toUpperCase());
-        toggleCleanerDrive(sysIdx >= 0 ? sysIdx : 0, true);
-      }
-    } catch (e) {
-      console.error('loadCleanerDrives failed:', e);
-      if (retryCount < 2) {
-        setTimeout(() => loadCleanerDrives(retryCount + 1), 600);
-      } else {
-        bar.innerHTML = `<div class="cleaner-drive-error">读取磁盘失败 (${escapeHtml(e.message || String(e))})，<button type="button" class="btn-ghost sm" onclick="loadCleanerDrives(1)"><i class="ph ph-arrow-counter-clockwise"></i> 点击重试</button></div>`;
-      }
-    }
-  }
-  window.loadCleanerDrives = loadCleanerDrives;
-
-  function toggleCleanerDrive(i, force) {
-    const d = cleanerDrives[i];
-    if (!d) return;
-    const el = document.getElementById('cleanerDrvCard' + i);
-    const on = force !== undefined ? force : !cleanerSelDrives.has(d.drive);
-    if (on) {
-      cleanerSelDrives.add(d.drive);
-      if (el) el.classList.add('selected');
-    } else {
-      cleanerSelDrives.delete(d.drive);
-      if (el) el.classList.remove('selected');
-    }
-  }
-  window.toggleCleanerDrive = toggleCleanerDrive;
-
-  function startCleanerScan() {
-    const roots = [...cleanerSelDrives];
-    const extra = (document.getElementById('cleanerExtraRoot')?.value || '').trim();
-    const deep = document.getElementById('cleanerChkDeep')?.checked || false;
-    if (extra) roots.push(extra);
-    if (!roots.length) {
-      alert('请先选择要扫描的磁盘或输入自定义目录');
-      return;
-    }
-    const btnScan = document.getElementById('cleanerBtnScan');
-    if (btnScan) btnScan.disabled = true;
-    const elEmpty = document.getElementById('cleanerEmpty');
-    const elMain = document.getElementById('cleanerMain');
-    const elCards = document.getElementById('cleanerCards');
-    const elDSumm = document.getElementById('cleanerDriveSumm');
-    const elReport = document.getElementById('cleanerReport');
-    if (elEmpty) elEmpty.style.display = 'none';
-    if (elMain) elMain.style.display = 'none';
-    if (elCards) elCards.style.display = 'none';
-    if (elDSumm) elDSumm.classList.remove('show');
-    if (elReport) elReport.classList.remove('show');
-    const box = document.getElementById('cleanerStatusBox');
-    if (box) box.classList.add('show');
-    const txt = document.getElementById('cleanerStatusText');
-    if (txt) txt.textContent = `开始${deep ? '全盘深扫' : '靶向快扫'} ${roots.join(', ')} ...`;
-
-    fetch('/api/cleaner/scan', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ roots, deep })
-    }).then(r => r.json()).then(j => {
-      if (j.error) {
-        if (txt) txt.textContent = '扫描启动错误: ' + j.error;
-        if (box) box.classList.remove('show');
-        if (btnScan) btnScan.disabled = false;
-        return;
-      }
-      pollCleanerStatus();
-    }).catch(e => {
-      if (txt) txt.textContent = '请求失败: ' + e;
-      if (btnScan) btnScan.disabled = false;
-    });
-  }
-
-  function pollCleanerStatus() {
-    clearTimeout(cleanerPollTimer);
-    cleanerPollTimer = setTimeout(async () => {
-      try {
-        const resp = await fetch('/api/cleaner/status');
-        if (!resp.ok) return;
-        const s = await resp.json();
-        const btnScan = document.getElementById('cleanerBtnScan');
-        const box = document.getElementById('cleanerStatusBox');
-        const txt = document.getElementById('cleanerStatusText');
-        if (s.error) {
-          if (txt) txt.textContent = '扫描出错: ' + s.error.split('\n')[0];
-          if (btnScan) btnScan.disabled = false;
-          return;
-        }
-        if (s.scanning) {
-          if (txt) txt.textContent = s.scan_progress || '扫描中...';
-          pollCleanerStatus();
-        } else {
-          if (box) box.classList.remove('show');
-          if (btnScan) btnScan.disabled = false;
-          await loadCleanerResult();
-          if (window._autoOpenAiReportAfterScan) {
-            window._autoOpenAiReportAfterScan = false;
-            openCleanerAiReport();
-          }
-        }
-      } catch (e) {
-        pollCleanerStatus();
-      }
-    }, 600);
-  }
-
-  async function loadCleanerResult() {
-    try {
-      const resp = await fetch('/api/cleaner/result');
-      if (!resp.ok) return;
-      const j = await resp.json();
-      if (j.error) {
-        const empty = document.getElementById('cleanerEmpty');
-        if (empty) { empty.textContent = j.error; empty.style.display = 'block'; }
-        return;
-      }
-      cleanerCands = j.candidates || [];
-      cleanerCandByUid = {};
-      cleanerCands.forEach((c, i) => { c.uid = i; cleanerCandByUid[i] = c; });
-
-      const cTotal = document.getElementById('cleanerTotalSize');
-      const cCand = document.getElementById('cleanerCandCount');
-      const cNFiles = document.getElementById('cleanerNFiles');
-      if (cTotal) cTotal.textContent = j.total_size_h || '-';
-      if (cCand) cCand.textContent = `${(j.summary && j.summary.count) || 0} 项 / ${(j.summary && j.summary.total_size_h) || '-'}`;
-      if (cNFiles) cNFiles.textContent = `${(j.nfiles || 0).toLocaleString()} 个 / ${j.elapsed}s`;
-
-      const perm = j.perm || {};
-      const hint = document.getElementById('cleanerPermHint');
-      const hintText = document.getElementById('cleanerPermText');
-      if (!perm.is_admin && perm.locked_count > 0) {
-        if (hintText) hintText.textContent = `以管理员身份运行可多清理 ${perm.locked_count} 项系统垃圾（${perm.locked_size_h}）：Windows 临时文件、更新缓存、错误报告等需要管理员权限。`;
-        if (hint) hint.style.display = 'flex';
-      } else {
-        if (hint) hint.style.display = 'none';
-      }
-
-      const elCards = document.getElementById('cleanerCards');
-      const elMain = document.getElementById('cleanerMain');
-      const elEmpty = document.getElementById('cleanerEmpty');
-      if (elCards) elCards.style.display = 'grid';
-      if (elMain) elMain.style.display = 'block';
-      if (elEmpty) elEmpty.style.display = 'none';
-
-      const dsumm = document.getElementById('cleanerDriveSumm');
-      const dsummBody = document.getElementById('cleanerDriveSummBody');
-      if (dsumm && dsummBody) {
-        if ((j.drives || []).length > 0) {
-          dsummBody.innerHTML = j.drives.map(m =>
-            `<div class="cleaner-drivesumm-row">
-              <span class="dv">${escapeHtml(m.drive)} 盘</span>
-              <span class="dt">占用 ${escapeHtml(m.total_h)} · 耗时 ${m.elapsed}s · ${m.nfiles.toLocaleString()} 个文件</span>
-              <span class="dc">可清理 ${m.cand_count} 项 (${escapeHtml(m.cand_size_h)})</span>
-            </div>`).join('');
-          dsumm.classList.add('show');
-        } else {
-          dsumm.classList.remove('show');
-        }
-      }
-
-      buildCleanerFilters();
-      renderCleanerTable();
-
-      const topDirsBox = document.getElementById('cleanerTopdirsBox');
-      const topDirs = document.getElementById('cleanerTopdirs');
-      if (topDirsBox && topDirs) {
-        if (j.top_dirs && j.top_dirs.length) {
-          topDirsBox.style.display = 'block';
-          topDirs.innerHTML = j.top_dirs.map(([s, p]) =>
-            `<div class="cleaner-topdirs-item"><span class="p" title="${escapeHtml(p)}">${escapeHtml(p)}</span><span>${escapeHtml(s)}</span></div>`).join('');
-        } else {
-          topDirsBox.style.display = 'none';
-        }
-      }
-
-      updateCleanerSel();
-    } catch (e) {
-      console.error('loadCleanerResult failed:', e);
-    }
-  }
-
-  function getCleanerCandDrive(c) {
-    return (c.path || '')[0].toUpperCase();
-  }
-
-  function buildCleanerFilters() {
-    const wrap = document.getElementById('cleanerFilters');
-    if (!wrap) return;
-    let html = `<div class="cleaner-filter-search">
-      <i class="ph ph-magnifying-glass"></i>
-      <input type="text" id="cleanerSearchInput" value="${escapeHtml(cleanerSearchText)}" placeholder="智能搜索应用、缓存性质、项目或路径（如 Gradle、Chrome、LunarCore、着色器）..." oninput="onCleanerSearch(this.value)">
-    </div><div class="cleaner-chips-row">`;
-
-    const risks = [['all', '全部风险'], ['safe', '✅ 安全'], ['review', '⚠️ 建议确认'], ['caution', '🛑 谨慎']];
-    html += risks.map(([k, n]) =>
-      `<span class="cleaner-chip ${cleanerFilter.risk === k ? 'on' : ''}" onclick="setCleanerFilter('risk','${k}')">${n}</span>`).join('');
-
-    const drvs = [...new Set(cleanerCands.map(getCleanerCandDrive))].sort();
-    if (drvs.length > 1) {
-      html += '<span class="cleaner-filter-sep">|</span>';
-      html += `<span class="cleaner-chip ${cleanerFilter.drive === 'all' ? 'on' : ''}" onclick="setCleanerFilter('drive','all')">全部盘</span>`;
-      html += drvs.map(d => {
-        const n = cleanerCands.filter(c => getCleanerCandDrive(c) === d).length;
-        return `<span class="cleaner-chip ${cleanerFilter.drive === d ? 'on' : ''}" onclick="setCleanerFilter('drive','${d}')">${d} 盘 (${n})</span>`;
-      }).join('');
-    }
-
-    const byCat = {};
-    cleanerCands.forEach(c => {
-      byCat[c.category_name] = (byCat[c.category_name] || 0) + 1;
-    });
-    const cats = Object.keys(byCat);
-    if (cats.length > 1) {
-      html += '<span class="cleaner-filter-sep">|</span>';
-      html += `<span class="cleaner-chip ${cleanerFilter.cat === 'all' ? 'on' : ''}" onclick="setCleanerFilter('cat','all')">全部类别</span>`;
-      html += cats.map(c =>
-        `<span class="cleaner-chip ${cleanerFilter.cat === c ? 'on' : ''}" onclick="setCleanerFilter('cat','${c}')">${escapeHtml(c)} (${byCat[c]})</span>`).join('');
-    }
-    html += '</div>';
-    wrap.innerHTML = html;
-  }
-
-  function onCleanerSearch(val) {
-    cleanerSearchText = (val || '').trim();
-    renderCleanerTable();
-  }
-  window.onCleanerSearch = onCleanerSearch;
-
-  function setCleanerFilter(k, v) {
-    cleanerFilter[k] = v;
-    buildCleanerFilters();
-    renderCleanerTable();
-  }
-  window.setCleanerFilter = setCleanerFilter;
-
-  function filterCleanerCand(c) {
-    const q = cleanerSearchText ? cleanerSearchText.toLowerCase() : '';
-    const matchQ = !q || (
-      (c.title || '').toLowerCase().indexOf(q) > -1 ||
-      (c.path || '').toLowerCase().indexOf(q) > -1 ||
-      (c.owner_app || '').toLowerCase().indexOf(q) > -1 ||
-      (c.cache_type || '').toLowerCase().indexOf(q) > -1 ||
-      (c.purpose || '').toLowerCase().indexOf(q) > -1 ||
-      (c.insight || '').toLowerCase().indexOf(q) > -1
-    );
-    return matchQ &&
-           (cleanerFilter.risk === 'all' || c.risk === cleanerFilter.risk) &&
-           (cleanerFilter.cat === 'all' || c.category_name === cleanerFilter.cat) &&
-           (cleanerFilter.drive === 'all' || getCleanerCandDrive(c) === cleanerFilter.drive);
-  }
-
-  function renderCleanerTable() {
-    const tbody = document.getElementById('cleanerTbody');
-    if (!tbody) return;
-    const rows = cleanerCands.filter(filterCleanerCand);
-    tbody.innerHTML = rows.map(c => `
-      <tr class="row-${c.risk}">
-        <td><input type="checkbox" class="cleaner-chk" ${c.selected ? 'checked' : ''} onchange="toggleCleanerOne(${c.uid}, this.checked)"></td>
-        <td><span class="cleaner-badge ${c.risk}">${escapeHtml(c.risk_name)}</span></td>
-        <td class="cleaner-size">${escapeHtml(c.size_h)}</td>
-        <td>
-          <div class="cleaner-title">
-            <span class="cleaner-drvtag">${getCleanerCandDrive(c)}</span>
-            <span style="font-weight:600">${escapeHtml(c.title)}</span>
-            ${c.owner_app ? `<span class="cleaner-tag cleaner-tag-app" title="所属应用"><i class="ph ph-cube"></i> ${escapeHtml(c.owner_app)}</span>` : ''}
-            ${c.cache_type ? `<span class="cleaner-tag cleaner-tag-type" title="缓存性质"><i class="ph ph-tag"></i> ${escapeHtml(c.cache_type)}</span>` : ''}
-            ${c.is_group ? ` <span class="cleaner-tag-group">×${c.group_count} 项</span>` : ''}
-            <span class="cleaner-type-icon">${c.is_dir ? '📁' : '📄'}</span>
-          </div>
-
-          <div class="cleaner-path">${escapeHtml(c.path)}</div>
-
-          ${(c.project_warning || c.is_project) ? `
-          <div class="cleaner-proj-warn">
-            <i class="ph ph-shield-warning"></i>
-            <span>${escapeHtml(c.project_warning || `属于本地开发工程【${c.project_name || '代码工程'}】，代码受写保护；若清理需重建依赖`)}</span>
-          </div>` : ''}
-
-          ${c.insight ? `
-          <div class="cleaner-insight">
-            <i class="ph ph-lightbulb"></i>
-            <span>${escapeHtml(c.insight)}</span>
-          </div>` : ''}
-
-          <div class="cleaner-smart-meta">
-            <div class="cleaner-meta-row">
-              <span class="cleaner-meta-lbl lbl-purpose">用途</span>
-              <span class="cleaner-meta-val">${escapeHtml(c.purpose || c.description || (c.category_name ? `${c.category_name}相关缓存与临时文件` : '软件运行临时缓存'))}</span>
-            </div>
-            <div class="cleaner-meta-row">
-              <span class="cleaner-meta-lbl lbl-impact">影响</span>
-              <span class="cleaner-meta-val">${escapeHtml(c.recreate_cost || (c.risk === 'safe' ? '完全无损。临时交换或安装缓存，删除后系统或应用在需要时会自动重新创建。' : (c.risk === 'review' ? '不影响代码源文件。下次运行或调试时需重新下载/加载对应资源。' : '请谨慎核实，可能包含本地配置或资产。')))}</span>
-            </div>
-            <div class="cleaner-meta-row">
-              <span class="cleaner-meta-lbl lbl-advice">建议</span>
-              <span class="cleaner-meta-val highlight">${escapeHtml(c.advice || (c.risk === 'safe' ? '🟢 推荐清理：无副作用，可直接释放空间' : (c.risk === 'review' ? '🟡 建议确认：若近期不使用该工程/工具可清理' : '🔴 建议保留：存在一定重建成本')))}</span>
-            </div>
-            ${c.recovery_cmd ? `
-            <div class="cleaner-meta-row">
-              <span class="cleaner-meta-lbl lbl-recovery">恢复方案</span>
-              <span class="cleaner-meta-val recovery-cmd">${escapeHtml(c.recovery_cmd)}</span>
-            </div>` : ''}
-          </div>
-        </td>
-      </tr>`).join('');
-    updateCleanerSel();
-  }
-
-  function toggleCleanerOne(uid, checked) {
-    const c = cleanerCandByUid[uid];
-    if (!c) return;
-    c.selected = checked;
-    fetch('/api/cleaner/select', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paths: [c.path], selected: checked })
-    }).catch(() => {});
-    updateCleanerSel();
-  }
-  window.toggleCleanerOne = toggleCleanerOne;
-
-  function toggleCleanerAll(checked) {
-    const rows = cleanerCands.filter(filterCleanerCand);
-    rows.forEach(c => c.selected = checked);
-    fetch('/api/cleaner/select', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paths: rows.map(c => c.path), selected: checked })
-    }).catch(() => {});
-    renderCleanerTable();
-  }
-
-  function quickSelectCleaner(risk) {
-    const rows = cleanerCands.filter(c => c.risk === risk);
-    rows.forEach(c => c.selected = true);
-    fetch('/api/cleaner/select', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paths: rows.map(c => c.path), selected: true })
-    }).catch(() => {});
-    renderCleanerTable();
-  }
-
-  function clearCleanerSel() {
-    cleanerCands.forEach(c => c.selected = false);
-    fetch('/api/cleaner/select', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paths: cleanerCands.map(c => c.path), selected: false })
-    }).catch(() => {});
-    renderCleanerTable();
-  }
-
-  function updateCleanerSel() {
-    const sel = cleanerCands.filter(c => c.selected);
-    const bytes = sel.reduce((a, c) => a + c.size, 0);
-    const selCountEl = document.getElementById('cleanerSelCount');
-    if (selCountEl) selCountEl.textContent = sel.length;
-    const selSizeEl = document.getElementById('cleanerSelTotalSize');
-    if (selSizeEl) selSizeEl.textContent = cleanerH(bytes);
-    const cSel = document.getElementById('cleanerSelSize');
-    if (cSel) cSel.textContent = cleanerH(bytes);
-    const bar = document.getElementById('cleanerActionbar');
-    if (bar) bar.style.display = cleanerCands.length ? 'block' : 'none';
-  }
-
-  async function doCleanerClean(dryRun) {
-    const sel = cleanerCands.filter(c => c.selected);
-    if (!sel.length) {
-      alert('请先勾选要清理的项（默认全不勾选，查看清单后再确认）');
-      return;
-    }
-    const bytes = sel.reduce((a, c) => a + c.size, 0);
-    if (!dryRun) {
-      const byRisk = {};
-      sel.forEach(c => { byRisk[c.risk] = (byRisk[c.risk] || 0) + 1; });
-      const riskTxt = ['safe', 'review', 'caution']
-        .filter(k => byRisk[k])
-        .map(k => `${({ safe: '✅安全', review: '⚠️建议确认', caution: '🛑谨慎' })[k]} ${byRisk[k]} 项`)
-        .join('，');
-      if (!confirm(`确认清理选中的 ${sel.length} 项（${cleanerH(bytes)}）？\n${riskTxt}\n\n所有文件将移入系统回收站，安全可恢复。`)) return;
-    }
-    const btnScan = document.getElementById('cleanerBtnScan');
-    if (btnScan) btnScan.disabled = true;
-    const box = document.getElementById('cleanerStatusBox');
-    if (box) box.classList.add('show');
-    const txt = document.getElementById('cleanerStatusText');
-    if (txt) txt.textContent = dryRun ? '正在预览分析...' : '正在清理并移入回收站...';
-
-    try {
-      const resp = await fetch('/api/cleaner/clean', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dry_run: dryRun, paths: sel.map(c => c.path) })
-      });
-      const j = await resp.json();
-      if (btnScan) btnScan.disabled = false;
-      if (j.error) {
-        alert('清理提交错误: ' + j.error);
-        if (box) box.classList.remove('show');
-        return;
-      }
-      pollCleanerClean();
-    } catch (e) {
-      if (btnScan) btnScan.disabled = false;
-      alert('网络请求失败: ' + e);
-    }
-  }
-
-  function pollCleanerClean() {
-    clearTimeout(cleanerCleanTimer);
-    cleanerCleanTimer = setTimeout(async () => {
-      try {
-        const resp = await fetch('/api/cleaner/status');
-        if (!resp.ok) return;
-        const s = await resp.json();
-        const box = document.getElementById('cleanerStatusBox');
-        const txt = document.getElementById('cleanerStatusText');
-        if (s.cleaning && s.cleaning.running) {
-          if (txt) txt.textContent = `清理中 [${s.cleaning.done}/${s.cleaning.total}] ${s.cleaning.current || ''}`;
-          if (box) box.classList.add('show');
-          pollCleanerClean();
-        } else {
-          if (box) box.classList.remove('show');
-          const rResp = await fetch('/api/cleaner/report');
-          if (!rResp.ok) return;
-          const rep = await rResp.json();
-          if (!rep || rep.error) return;
-          showCleanerReport(rep, rep.dry_run);
-          const done = new Set(rep.cleaned_candidates || []);
-          if (done.size) {
-            cleanerCands = cleanerCands.filter(c => !done.has(c.path));
-            cleanerCandByUid = {};
-            cleanerCands.forEach((c, i) => { c.uid = i; cleanerCandByUid[i] = c; });
-            renderCleanerTable();
-            loadCleanerDrives();
-          }
-        }
-      } catch (e) {
-        pollCleanerClean();
-      }
-    }, 700);
-  }
-
-  function showCleanerReport(j, dryRun) {
-    const title = document.getElementById('cleanerReportTitle');
-    if (title) {
-      title.innerHTML = dryRun
-        ? `<i class="ph ph-eye"></i> 预览报告：预计可释放 ${escapeHtml(j.total_freed_h)}（未实际删除）`
-        : `<i class="ph ph-check-circle"></i> 清理完成：逻辑释放 ${escapeHtml(j.total_freed_h)}${j.physical_freed_h ? ' | 物理增加 ' + escapeHtml(j.physical_freed_h) : ''}`;
-    }
-    const lines = (j.results || []).slice(0, 150).map(r => {
-      const tag = { deleted: '删除', moved_to_trash: '回收站', skipped: '跳过', failed: '失败' }[r.action] || r.action;
-      const sz = cleanerH(r.size || 0);
-      return `[${tag}] ${sz.padStart(9)}  ${r.path}${r.reason ? '  (' + r.reason + ')' : ''}`;
-    });
-    if ((j.results || []).length > 150) lines.push(`... 共 ${j.results.length} 项（仅展示前 150 项）`);
-    lines.push('');
-    lines.push(`逻辑释放 (入回收站): ${j.total_freed_h || '0 B'} | 跳过: ${j.total_skipped || 0} | 失败: ${j.total_failed || 0}`);
-    if (!dryRun && j.disk_deltas && Object.keys(j.disk_deltas).length) {
-      for (const [drv, d] of Object.entries(j.disk_deltas)) {
-        lines.push(`💾 [${drv} 盘物理可用增加] ${d.delta_h || '0 B'} (可用空间: ${d.before_h || ''} -> ${d.after_h || ''})`);
-      }
-    }
-    if (!dryRun && j.recycle_bin_size_h) {
-      lines.push(`ℹ️ 回收站当前实际占用 ${j.recycle_bin_size_h}（若物理可用空间未增加，请点击右上角“清空回收站”彻底释放）。`);
-    }
-    if (j.log_file) lines.push(`审计日志: ${j.log_file}`);
-    const pre = document.getElementById('cleanerReportPre');
-    if (pre) pre.textContent = lines.join('\n');
-    const card = document.getElementById('cleanerReport');
-    if (card) {
-      card.classList.add('show');
-      card.scrollIntoView({ behavior: 'smooth' });
-    }
-  }
-
-  async function emptyCleanerRecycleBin() {
-    if (!confirm('确定要清空 Windows 回收站吗？\n清空后回收站中的文件将无法恢复。')) return;
-    const btn = document.getElementById('cleanerBtnEmptyRb');
-    if (btn) btn.disabled = true;
-    try {
-      const resp = await fetch('/api/cleaner/empty_recycle_bin', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}'
-      });
-      const j = await resp.json();
-      if (j && j.ok) {
-        alert('回收站已成功清空！');
-        loadCleanerDrives();
-      } else {
-        alert('清空未完全完成或回收站已为空');
-      }
-    } catch (e) {
-      alert('清空请求失败: ' + e);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  }
-
-  async function cleanerElevate() {
-    if (!confirm('以管理员身份重启小宇工具箱以清理 Windows 临时文件、更新缓存与系统组件日志？\n点击确认将触发 Windows UAC 提示。')) return;
-    try {
-      const resp = await fetch('/api/cleaner/elevate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      const j = await resp.json();
-      if (j && j.ok) {
-        alert('已成功请求管理员权限启动，请在弹出的系统提示中允许。');
-      } else {
-        alert('提权重启请求失败，请尝试手动以管理员身份运行。');
-      }
-    } catch (e) {
-      alert('请求错误: ' + e);
-    }
-  }
-
-  async function openCleanerWinapp2() {
-    try {
-      const resp = await fetch('/api/cleaner/winapp2_info');
-      const info = await resp.json();
-      let msg = info.exists
-        ? `社区规则库状态：\n路径：${info.path}\n体积：${info.size_h}，包含 ${info.rule_count} 条本机适用规则\n${info.summary}\n\n是否立即从 BleachBit 上游检查并更新规则库？`
-        : `尚未安装 winapp2.ini 社区规则库。\n安装后可白嫖 4000+ 常见应用的高频缓存清理规则。\n\n是否立即从 GitHub 上游下载最新规则库？`;
-      if (!confirm(msg)) return;
-      const btn = document.getElementById('cleanerBtnWinapp2');
-      if (btn) btn.disabled = true;
-      const uResp = await fetch('/api/cleaner/update_winapp2', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      const uj = await uResp.json();
-      alert(uj.message || (uj.ok ? '规则库更新成功！' : '更新失败'));
-      loadCleanerDrives();
-    } catch (e) {
-      alert('获取规则库信息失败: ' + e);
-    } finally {
-      const btn = document.getElementById('cleanerBtnWinapp2');
-      if (btn) btn.disabled = false;
-    }
-  }
-
-  // ============================================================
-  // AI 决策审计报告生成与导出
-  // ============================================================
-  function generateClientAiReport(candidates, drives) {
-    const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
-    const totalSize = (candidates || []).reduce((s, c) => s + (c.size || 0), 0);
-    const totalCount = (candidates || []).length;
-
-    const projCands = (candidates || []).filter(c => c.is_project || c.project_root || (c.project_warning && c.project_warning.length > 0));
-    const safeCands = (candidates || []).filter(c => c.risk === 'safe' && !c.is_project);
-    const reviewCands = (candidates || []).filter(c => c.risk === 'review' && !c.is_project);
-
-    const lines = [];
-    lines.push("# 🤖 磁盘清理与资产安全 AI 决策审计报告");
-    lines.push("");
-    lines.push(`> **生成时间**：${nowStr}`);
-    lines.push(`> **扫描候选**：**${totalCount}** 项 | 逻辑释放潜力：**${cleanerH(totalSize)}**`);
-    lines.push("");
-    lines.push("## 🎯 给 AI 助手的审计指令 (Prompt to AI)");
-    lines.push("```text");
-    lines.push("你是一位资深的系统运维与全栈研发架构专家。");
-    lines.push("请仔细审阅以下从用户电脑真实扫描出的【待清理候选清单】。重点审查以下风险：");
-    lines.push("1. 本地代码工程与 Git 仓库：严格排查是否影响正在活跃开发的代码、是否包含未提交文件、重建依赖是否需要特殊网络/私有 Token；");
-    lines.push("2. AI 模型与预训练权重：评估体积大、下载昂贵的大模型文件（HuggingFace / Ollama / PyTorch），确认是否仍有使用价值；");
-    lines.push("3. 系统与日常软件缓存：识别可零风险清除的纯临时垃圾；");
-    lines.push("请在审阅后，按以下三部分给出明确裁决：");
-    lines.push("  [1] 【推荐直接清理清单】（注明预计释放体积，并给出确认理由）");
-    lines.push("  [2] 【强烈建议保留清单】（详细说明为何不能动、动了会有何后果）");
-    lines.push("  [3] 【一键安全清理执行建议】（提供可直接执行的精简路径或 CLI 命令）");
-    lines.push("```");
-    lines.push("");
-
-    if (drives && drives.length > 0) {
-      lines.push("## 📊 一、各盘扫描概况");
-      lines.push("| 盘符 | 类型 | 剩余空间 | 使用率 | 状态 |");
-      lines.push("|---|---|---|---|---|");
-      drives.forEach(d => {
-        lines.push(`| ${d.drive} | ${d.label || '本地磁盘'} | 剩 ${cleanerH(d.free)} | ${d.used_pct}% | ${d.used_pct >= 85 ? '🔴 很满' : (d.used_pct >= 70 ? '🟡 偏满' : '🟢 充裕')} |`);
-      });
-      lines.push("");
-    }
-
-    lines.push(`## 🏢 二、本地代码工程相关项 (${projCands.length} 项，共 ${cleanerH(projCands.reduce((s, c) => s + (c.size || 0), 0))})`);
-    if (projCands.length > 0) {
-      lines.push("*⚠️ 注意：以下清理项位于用户的本地开发工程或代码仓库内。虽然清理不会删除源代码文件（保存在 src/ 等目录下），但会清空本地依赖库或编译产物。*");
-      lines.push("");
-      projCands.forEach((c, idx) => {
-        lines.push(`### ${idx + 1}. \`[${c.project_name || '本地工程'}]\` ${c.title}`);
-        lines.push(`- **绝对路径**：\`${c.path}\``);
-        lines.push(`- **占用体积**：**${c.size_h}** (${(c.size || 0).toLocaleString()} 字节) ${c.is_dir ? '(目录 📁)' : '(单文件 📄)'}`);
-        lines.push(`- **归属工程根**：\`${c.project_root || '未明确工程根'}\``);
-        lines.push(`- **所属应用/框架**：${c.owner_app || '前端/通用工程'}`);
-        lines.push(`- **缓存性质**：${c.cache_type || '项目依赖/构建产物'}`);
-        lines.push(`- **详细用途**：${c.purpose || c.description || '工程日常编译产物或第三方依赖库'}`);
-        lines.push(`- **清理后果与重建代价**：${c.recreate_cost || '无损工程代码。下次运行需重新安装依赖或编译。'}`);
-        lines.push(`- **规则建议**：${c.advice || '活跃项目建议保留；已归档工程可清理。'}`);
-        if (c.recovery_cmd) lines.push(`- **恢复命令**：\`${c.recovery_cmd}\``);
-        if (c.insight) lines.push(`- **智能探针洞察**：\`${c.insight}\``);
-        lines.push("");
-      });
-    } else {
-      lines.push("*(未检测到本地代码工程相关的待清理项，安全。)*\n");
-    }
-
-    const aiCands = (candidates || []).filter(c => (c.category === 'ai' || (c.path || '').toLowerCase().includes('huggingface') || (c.path || '').toLowerCase().includes('ollama')));
-    lines.push(`## 🧠 三、AI 模型权重与大模型缓存 (${aiCands.length} 项，共 ${cleanerH(aiCands.reduce((s, c) => s + (c.size || 0), 0))})`);
-    if (aiCands.length > 0) {
-      lines.push("*⚠️ 注意：大模型文件通常体积巨大且下载流量高昂，请结合自身实际使用频率裁决。*");
-      lines.push("");
-      aiCands.forEach((c, idx) => {
-        lines.push(`### ${idx + 1}. ${c.title}`);
-        lines.push(`- **绝对路径**：\`${c.path}\``);
-        lines.push(`- **占用体积**：**${c.size_h}**`);
-        lines.push(`- **所属工具**：${c.owner_app || 'AI 工具链'}`);
-        lines.push(`- **详细用途**：${c.purpose || '模型权重或推理缓存'}`);
-        lines.push(`- **清理后果**：${c.recreate_cost || '删除后若代码重新推理需耗时重新下载大量流量。'}`);
-        lines.push(`- **建议**：${c.advice || '只有确定不再使用的模型才建议删除。'}`);
-        if (c.insight) lines.push(`- **包含模型**：\`${c.insight}\``);
-        lines.push("");
-      });
-    } else {
-      lines.push("*(未检测到大体积 AI 模型缓存。)*\n");
-    }
-
-    lines.push(`## ⚡ 四、系统与应用安全垃圾项 (${safeCands.length} 项，共 ${cleanerH(safeCands.reduce((s, c) => s + (c.size || 0), 0))})`);
-    lines.push("*此类通常属于已安装更新残留、临时交换文件、网页离线静态副本，删后完全无损，下次按需重建。*");
-    lines.push("");
-    if (safeCands.length > 0) {
-      lines.push("| 序号 | 规则名称 | 体积 | 绝对路径 | 详细用途 | 影响与重建 |");
-      lines.push("|---|---|---|---|---|---|");
-      safeCands.slice(0, 40).forEach((c, idx) => {
-        const purp = (c.purpose || c.description || '临时交换文件').replace(/\|/g, ' ');
-        const cost = (c.recreate_cost || '完全无损，自动重建').replace(/\|/g, ' ');
-        lines.push(`| ${idx + 1} | ${c.title} | **${c.size_h}** | \`${c.path}\` | ${purp} | ${cost} |`);
-      });
-      if (safeCands.length > 40) {
-        lines.push(`| ... | 另有 ${safeCands.length - 40} 个小项省略呈现 | ... | ... | ... | ... |`);
-      }
-      lines.push("");
-    } else {
-      lines.push("*(无安全项)*\n");
-    }
-
-    const otherReview = reviewCands.filter(c => !aiCands.includes(c));
-    lines.push(`## ⚠️ 五、建议审阅项与备份档案 (${otherReview.length} 项，共 ${cleanerH(otherReview.reduce((s, c) => s + (c.size || 0), 0))})`);
-    if (otherReview.length > 0) {
-      lines.push("| 序号 | 规则名称 | 体积 | 绝对路径 | 建议说明 |");
-      lines.push("|---|---|---|---|---|");
-      otherReview.forEach((c, idx) => {
-        const adv = (c.advice || c.purpose || '建议确认后再清理').replace(/\|/g, ' ');
-        lines.push(`| ${idx + 1} | ${c.title} | **${c.size_h}** | \`${c.path}\` | ${adv} |`);
-      });
-      lines.push("");
-    } else {
-      lines.push("*(无其它建议审阅项)*\n");
-    }
-
-    lines.push("---");
-    lines.push("## 📝 请 AI 专家开始裁决");
-    lines.push("请通读上述各区清单，综合考虑 Master 的磁盘健康度与研发资产安全性，给出精确到项的决策指导方案。");
-
-    return lines.join("\n");
-  }
-
-  async function openCleanerAiReport() {
-    if (!cleanerCands || cleanerCands.length === 0) {
-      const wantScan = confirm('当前尚未执行扫描，待清理候选清单为空。\n是否立即执行快速扫描，并在完成后自动呈现 AI 决策审计报告？');
-      if (wantScan) {
-        window._autoOpenAiReportAfterScan = true;
-        startCleanerScan();
-      }
-      return;
-    }
-    const modal = document.getElementById('cleanerAiModalOverlay');
-    const pre = document.getElementById('cleanerAiPre');
-    const saveHint = document.getElementById('cleanerAiSaveHint');
-    if (!modal || !pre) return;
-
-    pre.textContent = '正在汇总资产分析与画像溯源，生成决策审计报告...';
-    modal.style.display = 'flex';
-
-    try {
-      const resp = await fetch('/api/cleaner/export_ai_report', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}'
-      });
-      if (resp.ok) {
-        const j = await resp.json();
-        cleanerAiReportText = j.markdown || '';
-        cleanerAiReportPath = j.filepath || '';
-        pre.textContent = cleanerAiReportText;
-        if (saveHint) saveHint.textContent = cleanerAiReportPath ? `已留档: ${cleanerAiReportPath}` : '';
-        return;
-      }
-    } catch (_) {}
-
-    cleanerAiReportText = generateClientAiReport(cleanerCands, cleanerDrives);
-    cleanerAiReportPath = '';
-    pre.textContent = cleanerAiReportText;
-    if (saveHint) saveHint.textContent = '即时生成 (可直接复制或下载)';
-  }
-
-  function closeCleanerAiReport() {
-    const modal = document.getElementById('cleanerAiModalOverlay');
-    if (modal) modal.style.display = 'none';
-  }
-
-  function copyCleanerAiReport() {
-    if (!cleanerAiReportText) return;
-    navigator.clipboard.writeText(cleanerAiReportText).then(() => {
-      const btn = document.getElementById('cleanerBtnCopyAiMd');
-      if (btn) {
-        const orig = btn.innerHTML;
-        btn.innerHTML = '<i class="ph ph-check"></i> 已复制到剪贴板！';
-        setTimeout(() => { btn.innerHTML = orig; }, 2000);
-      }
-    }).catch(err => {
-      alert('复制失败，请直接在文本框全选复制: ' + err);
-    });
-  }
-
-  function downloadCleanerAiReport() {
-    if (!cleanerAiReportText) return;
-    const blob = new Blob([cleanerAiReportText], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const dStr = new Date().toISOString().replace(/[-:T.]/g, '').slice(0, 14);
-    a.href = url;
-    a.download = `ai_cleanup_decision_${dStr}.md`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }
-
-  // ============================================================
-  // SpaceSniffer 官方原生磁盘空间透视调用器
-  // ============================================================
-  async function launchNativeSpaceSniffer(targetPath) {
-    const btn = document.getElementById('cleanerBtnLaunchNative');
-    const origHtml = btn ? btn.innerHTML : '';
-    try {
-      let p = (targetPath || '').trim();
-      if (!p) {
-        const extraInput = document.getElementById('cleanerExtraRoot');
-        if (extraInput && extraInput.value.trim()) {
-          p = extraInput.value.trim();
-        } else if (cleanerSelDrives && cleanerSelDrives.size > 0) {
-          p = [...cleanerSelDrives][0];
-        } else if (cleanerDrives && cleanerDrives.length > 0) {
-          p = cleanerDrives[0].drive;
-        } else {
-          p = 'C:\\';
-        }
-      }
-      if (btn) {
-        btn.disabled = true;
-        btn.innerHTML = '<i class="ph ph-spinner ph-spin"></i> 正在调起...';
-      }
-      const resp = await fetch('/api/cleaner/spacesniffer/native', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: p })
-      });
-      const j = await resp.json();
-      if (resp.ok && j.ok) {
-        console.log('[spacesniffer] Native launched for', p, 'PID:', j.pid);
-        if (btn) {
-          btn.innerHTML = `<i class="ph ph-check"></i> 已调起 (${escapeHtml(p)})`;
-          setTimeout(() => {
-            if (btn) {
-              btn.innerHTML = origHtml;
-              btn.disabled = false;
-            }
-          }, 3000);
-        }
-      } else {
-        if (btn) {
-          btn.innerHTML = origHtml;
-          btn.disabled = false;
-        }
-        alert(j.error || j.message || '调起官方原生 SpaceSniffer 失败');
-      }
-    } catch (e) {
-      if (btn) {
-        btn.innerHTML = origHtml;
-        btn.disabled = false;
-      }
-      alert('调起请求异常: ' + e);
-    }
-  }
-  window.launchNativeSpaceSniffer = launchNativeSpaceSniffer;
+  // 磁盘清理专区已拆分至 webui/cleaner_zone.js
 
   const ROUTES = [
     '#/dashboard', '#/ai', '#/news', '#/rankings', '#/compare',
     '#/agent/codex',
     '#/agent/antigravity',
+    '#/agent/monitor',
     '#/games', '#/cleaner', '#/translate', '#/clipboard',
     '#/nodes', '#/status'
   ];
@@ -12745,6 +11412,7 @@
     '#/compare': '#/ai-compare',
     '#/agent/codex': '#/agent/codex',
     '#/agent/antigravity': '#/agent/antigravity',
+    '#/agent/monitor': '#/agent/monitor',
     '#/games': '#/games',
     '#/translate': '#/translate',
     '#/clipboard': '#/clipboard',
@@ -12760,6 +11428,7 @@
     '#/compare': 'pgCompare',
     '#/agent/codex': 'pgCodex',
     '#/agent/antigravity': 'pgAntigravity',
+    '#/agent/monitor': 'pgAgentMonitor',
     '#/games': 'pgGames',
     '#/translate': 'pgTrans',
     '#/clipboard': 'pgClipboard',
@@ -12778,6 +11447,7 @@
     { id: 'ai-compare',  group: 'ai',       name: '模型对比',         href: '#/compare',     navRoute: '#/ai-compare',  desc: '多模型横向对比' },
     { id: 'agent-codex', group: 'agent',    name: 'OpenAI 专区',      href: '#/agent/codex', navRoute: '#/agent/codex', desc: 'Codex Desktop 多账号独立登录态切换与冷重启保护' },
     { id: 'agent-antigravity', group: 'agent', name: 'Antigravity 专区', href: '#/agent/antigravity', navRoute: '#/agent/antigravity', desc: 'Google Antigravity 桌面端多账号独立登录态管家，一键极速冷切换、RT 刷新令牌导入与配额监控' },
+    { id: 'agent-monitor', group: 'agent', core: true, name: '实时监控', href: '#/agent/monitor', navRoute: '#/agent/monitor', desc: 'Codex / AGY CLI / Claude Sonnet 子代理实时指令、命令输出与 Diff 监控' },
     { id: 'games',      group: 'games',    name: 'Epic喜加一',       href: '#/games',       navRoute: '#/games',       desc: 'Epic 每周免费游戏检测与半自动领取' },
     { id: 'cleaner',     group: 'tools',    name: '磁盘清理',         href: '#/cleaner',     navRoute: '#/cleaner',     desc: '智能磁盘扫描、规则分类与安全清理' },
     { id: 'nodes',       group: 'tools',    name: '节点检测',         href: '#/nodes',       navRoute: '#/nodes',       desc: 'Clash 节点测速与审计' },
@@ -13041,6 +11711,9 @@
     if (content) content.scrollTop = 0;
 
     // 3. 页面数据加载（事件绑定均已幂等，这里只负责拉数据）
+    if (hash !== '#/agent/monitor' && window.stopAgentMonitorPoll) {
+      window.stopAgentMonitorPoll();
+    }
     if (hash === '#/dashboard') {
       if (!state._liveRequested) {
         loadData();
@@ -13079,9 +11752,11 @@
       loadAiCompare();
       aiAutoRefresh('compare', () => startRankingsRefresh(state.compareSource, document.getElementById('btnCompareRefresh'), reloadCompareAfterRefresh, { silent: true }));
     } else if (hash === '#/agent/codex') {
-      initCodexPage();
+      if (window.initCodexPage) window.initCodexPage();
     } else if (hash === '#/agent/antigravity') {
       initAntigravityPage();
+    } else if (hash === '#/agent/monitor') {
+      if (window.initAgentMonitorPage) window.initAgentMonitorPage();
     } else if (hash === '#/games') {
       if (window.initGamesPage) window.initGamesPage();
       if (window.loadEpic) window.loadEpic();
@@ -13096,7 +11771,7 @@
     } else if (hash === '#/nodes') {
       initNodes();
     } else if (hash === '#/cleaner') {
-      initCleaner();
+      if (window.initCleaner) window.initCleaner();
     } else if (hash === '#/status') {
       fetchToolboxStatus();
       renderSourceStatusBar();

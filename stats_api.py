@@ -116,21 +116,42 @@ _EFFORT_PAREN_RE = re.compile(
 )
 
 
+_ORCHESTRATOR_PREFIX_RE = re.compile(
+    r"^orchestrator(?:\s*[:：\-]\s*|\s+)(.+)$",
+    re.IGNORECASE,
+)
+
+
 _MODEL_NAME_ALIASES = {
-    "gemini (m668)": "Orchestrator (Argon)",
-    "gemini (m669)": "Orchestrator (Argon)",
-    "gemini (m537)": "Orchestrator (Neon)",
+    "orchestrator (argon)": "Gemini 4 Argon",
+    "orchestrator (gemini 4 argon)": "Gemini 4 Argon",
+    "orchestrator (neon)": "Gemini 4 Neon",
+    "orchestrator (gemini 4 neon)": "Gemini 4 Neon",
+    "orchestrator (opus 5.5)": "Claude Opus 5.5",
+    "orchestrator (claude opus 5.5)": "Claude Opus 5.5",
+    "orchestrator (sonnet 5.5)": "Claude Sonnet 5.5",
+    "orchestrator (claude sonnet 5.5)": "Claude Sonnet 5.5",
+    "orchestrator (hydrogen)": "Gemini 4 Hydrogen",
+    "orchestrator (gemini 4 hydrogen)": "Gemini 4 Hydrogen",
+    "orchestrator (carbon)": "Gemini 4 Carbon",
+    "orchestrator (gemini 4 carbon)": "Gemini 4 Carbon",
+    "gemini (m668)": "Gemini 4 Argon",
+    "gemini (m669)": "Orchestrator (Executor)",
+    "gemini (m537)": "Gemini 4 Neon",
     "gemini (m532)": "Gemini 4 Neon",
     "gemini (m533)": "Gemini 4 Neon",
     "gemini (m534)": "Gemini 4 Neon",
     "gemini (m535)": "Gemini 4 Neon",
     "gemini (m530)": "Gemini 4 Hydrogen",
     "gemini (m531)": "Gemini 4 Hydrogen",
+    "gemini-flash-worker-agy": "Orchestrator (Executor)",
+    "gemini-pro-orchestrator-neon": "Gemini 4 Neon",
+    "gemini-pro-orchestrator-argon": "Gemini 4 Argon",
 }
 
 
 def _strip_model_effort(label):
-    """剥离模型名称末尾的思考强度后缀，并归并已知别称（如 Gemini (M530) -> Gemini 4 Hydrogen）。"""
+    """剥离模型名称末尾的思考强度后缀，并归并已知别称与 Orchestrator 规划模型。"""
     if not isinstance(label, str):
         return label
     cur = label.strip()
@@ -139,7 +160,26 @@ def _strip_model_effort(label):
         if not nxt or nxt == cur:
             break
         cur = nxt
-    return _MODEL_NAME_ALIASES.get(cur.lower(), cur)
+    hit = _MODEL_NAME_ALIASES.get(cur.lower())
+    if hit:
+        return hit
+    m_orch = _ORCHESTRATOR_PREFIX_RE.match(cur)
+    if m_orch:
+        inner = m_orch.group(1).strip()
+        if (inner.startswith("(") and inner.endswith(")")) or (
+            inner.startswith("（") and inner.endswith("）")
+        ):
+            inner = inner[1:-1].strip()
+        low = inner.lower()
+        if inner and "executor" not in low:
+            alias_hit = _MODEL_NAME_ALIASES.get(f"orchestrator ({low})")
+            if alias_hit:
+                return alias_hit
+            if low.startswith(("gemini ", "claude ", "gpt")):
+                return inner
+        elif low == "executor":
+            return "Orchestrator (Executor)"
+    return cur
 
 
 def hermes_agents(since_ts=None):
@@ -1740,20 +1780,20 @@ _CODEX_LOCK = threading.Lock()
 
 
 def _codex_rollout_files():
-    out = glob.glob(os.path.join(
-        CODEX_SESSIONS_DIR, "*", "*", "*", "rollout-*.jsonl"))
-    out += glob.glob(os.path.join(CODEX_ARCHIVED_DIR, "rollout-*.jsonl"))
-    return out
+    import codex_rollout_index
+    return codex_rollout_index.list_rollout_paths(
+        CODEX_SESSIONS_DIR, CODEX_ARCHIVED_DIR, include_archived=True, ttl=5.0
+    )
 
 
 def _codex_paths():
-    """rollout 文件列表（5 秒缓存：目录遍历不必每个请求都做一遍）。"""
-    now = time.time()
-    if _CODEX_MEM["paths"] and now - _CODEX_MEM["listed_at"] < 5:
-        return _CODEX_MEM["paths"]
-    paths = _codex_rollout_files()
+    """rollout 文件列表（复用 codex_rollout_index 5 秒缓存）。"""
+    import codex_rollout_index
+    paths = codex_rollout_index.list_rollout_paths(
+        CODEX_SESSIONS_DIR, CODEX_ARCHIVED_DIR, include_archived=True, ttl=5.0
+    )
     _CODEX_MEM["paths"] = paths
-    _CODEX_MEM["listed_at"] = now
+    _CODEX_MEM["listed_at"] = time.time()
     return paths
 
 
@@ -2141,7 +2181,7 @@ def _ls_info():
                                 break
                     except Exception:
                         continue
-                if not port:
+                if not port and token:
                     port = ports[0]
         except Exception:
             port = None
@@ -2222,7 +2262,7 @@ def _ag_load_cache():
         for k, v in dyn_map.items():
             if isinstance(k, str) and isinstance(v, str) and v:
                 cleaned = _strip_ag_effort(v)
-                if k in ("MODEL_PLACEHOLDER_M668", "MODEL_PLACEHOLDER_M669") and cleaned == "Gemini 4 Argon":
+                if k == "MODEL_PLACEHOLDER_M669" and cleaned != "Orchestrator (Executor)":
                     continue
                 _ANTIGRAVITY_MODEL_MAP[k] = cleaned
     return _AG_MEM["data"]
@@ -2237,9 +2277,14 @@ def _ag_save_cache(data):
 
 
 _AG_BRAIN_DIR = os.path.expanduser(r"~\.gemini\antigravity\brain")
+_AG_CLI_BRAIN_DIR = os.path.expanduser(r"~\.gemini\antigravity-cli\brain")
+_AG_CLI_LOG_DIR = os.path.expanduser(r"~\.gemini\antigravity-cli\log")
+_AG_CLI_MAIN_LOG = os.path.expanduser(r"~\.gemini\antigravity-cli\cli.log")
 _AG_STATE_FILE = os.path.expanduser(r"~\.gemini\antigravity\antigravity_state.pbtxt")
 _AG_NATIVE_MEM = {"files": {}}
 _AG_NATIVE_LOCK = threading.Lock()
+_AG_CLI_LOG_MEM = {"files": {}, "cid_models": {}}
+_AG_CLI_LOG_LOCK = threading.Lock()
 _AG_MODEL_SYNC_TS = 0.0
 
 _ANTIGRAVITY_MODEL_MAP = {
@@ -2258,9 +2303,9 @@ _ANTIGRAVITY_MODEL_MAP = {
     "MODEL_PLACEHOLDER_M533": "Gemini 4 Neon",
     "MODEL_PLACEHOLDER_M534": "Gemini 4 Neon",
     "MODEL_PLACEHOLDER_M535": "Gemini 4 Neon",
-    "MODEL_PLACEHOLDER_M537": "Orchestrator (Neon)",
-    "MODEL_PLACEHOLDER_M668": "Orchestrator (Argon)",
-    "MODEL_PLACEHOLDER_M669": "Orchestrator (Argon)",
+    "MODEL_PLACEHOLDER_M537": "Gemini 4 Neon",
+    "MODEL_PLACEHOLDER_M668": "Gemini 4 Argon",
+    "MODEL_PLACEHOLDER_M669": "Orchestrator (Executor)",
     "MODEL_PLACEHOLDER_M670": "Gemini 4 Carbon",
     "MODEL_PLACEHOLDER_M400": "Claude Opus 5.5",
     "MODEL_PLACEHOLDER_M401": "Claude Opus 5.5",
@@ -2320,8 +2365,8 @@ def _sync_ag_model_map(min_interval=60.0):
         for k, v in list(dyn.items()):
             if isinstance(k, str) and isinstance(v, str) and v:
                 cleaned = _strip_ag_effort(v)
-                if k in ("MODEL_PLACEHOLDER_M668", "MODEL_PLACEHOLDER_M669") and cleaned == "Gemini 4 Argon":
-                    cleaned = "Orchestrator (Argon)"
+                if k == "MODEL_PLACEHOLDER_M669" and cleaned != "Orchestrator (Executor)":
+                    cleaned = "Orchestrator (Executor)"
                 if cleaned != v:
                     dyn[k] = cleaned
                     updated = True
@@ -2342,6 +2387,56 @@ def _sync_ag_model_map(min_interval=60.0):
         return False
 
 
+_AG_SLUG_EFFORT_RE = re.compile(
+    r"-(?:minimal|min|low|medium|med|high|xhigh|max|maximum|thinking|reasoning)$",
+    re.IGNORECASE,
+)
+
+_AG_SLUG_MAP = {
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-argon": "Gemini 4 Argon",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-hydrogen-tiered": "Gemini 4 Hydrogen",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-3-8-flash": "Gemini 3.8 Flash",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+    "gemini-3-7-flash": "Gemini 3.7 Flash",
+    "gemini-3.7-flash": "Gemini 3.7 Flash",
+    "claude-opus-5-5": "Claude Opus 5.5",
+    "claude-opus-5.5": "Claude Opus 5.5",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5",
+    "claude-sonnet-5.5": "Claude Sonnet 5.5",
+    "claude-haiku-5-5": "Claude Haiku 5.5",
+    "claude-haiku-5.5": "Claude Haiku 5.5",
+    "claude-opus-4-6": "Claude Opus 4.6",
+    "claude-opus-4.6": "Claude Opus 4.6",
+    "claude-sonnet-4-6": "Claude Sonnet 4.6",
+    "claude-sonnet-4.6": "Claude Sonnet 4.6",
+}
+
+
+def _normalize_ag_slug(raw):
+    """仅用于 Antigravity 模型 ID / transcript slug 的规范化，不影响其他客户端命名。"""
+    if not isinstance(raw, str):
+        return raw
+    s = raw.strip()
+    if not s:
+        return s
+    hit = _MODEL_NAME_ALIASES.get(s.lower())
+    if hit:
+        return hit
+    cur = s
+    for _ in range(3):
+        nxt = _AG_SLUG_EFFORT_RE.sub("", cur).strip()
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+    mapped = _AG_SLUG_MAP.get(cur.lower())
+    if mapped:
+        return mapped
+    return s
+
+
 def _resolve_ag_model(model_id):
     """将 Antigravity 内部占位符转换为友好模型名称（自动合并不同思考强度）。"""
     if not model_id:
@@ -2354,7 +2449,7 @@ def _resolve_ag_model(model_id):
         if model_id in _ANTIGRAVITY_MODEL_MAP:
             return _strip_ag_effort(_ANTIGRAVITY_MODEL_MAP[model_id])
     if not model_id.startswith("MODEL_"):
-        return _strip_ag_effort(model_id)
+        return _strip_ag_effort(_normalize_ag_slug(model_id))
     parts = model_id.split("_")
     return f"Gemini ({parts[-1]})"
 
@@ -2374,8 +2469,104 @@ def _get_ag_default_model():
     return ""
 
 
-def _antigravity_parse_transcript(log_path, cid):
-    """解析单个 Antigravity 会话的 transcript.jsonl 为逐事件行。"""
+def _ag_cli_cid_models():
+    """从 antigravity-cli 日志增量提取 conversation_id -> model 映射。"""
+    candidates = []
+    if _AG_CLI_LOG_DIR and os.path.isdir(_AG_CLI_LOG_DIR):
+        try:
+            for entry in os.scandir(_AG_CLI_LOG_DIR):
+                if entry.is_file() and entry.name.startswith("cli-") and entry.name.endswith(".log"):
+                    candidates.append(entry.path)
+        except OSError:
+            pass
+    if _AG_CLI_MAIN_LOG and os.path.isfile(_AG_CLI_MAIN_LOG):
+        candidates.append(_AG_CLI_MAIN_LOG)
+    if not candidates:
+        return {}
+
+    file_stats = []
+    live = set()
+    for lp in candidates:
+        try:
+            st = os.stat(lp)
+        except OSError:
+            continue
+        live.add(lp)
+        file_stats.append((st.st_mtime, lp, (st.st_size, int(st.st_mtime))))
+    file_stats.sort(key=lambda x: x[0])
+
+    cache = _AG_CLI_LOG_MEM["files"]
+    dirty = False
+    for _, lp, key in file_stats:
+        with _AG_CLI_LOG_LOCK:
+            hit = cache.get(lp)
+            if hit and hit[0] == key:
+                continue
+        per_file = {}
+        try:
+            with open(lp, "rb") as f:
+                raw = f.read()
+            if b"Print mode:" in raw or b"Model ID " in raw:
+                cur_model = None
+                for line in raw.decode("utf-8", errors="replace").splitlines():
+                    if "Print mode: starting" in line:
+                        m = re.search(r'model="([^"]+)"', line)
+                        if m:
+                            cur_model = m.group(1)
+                        c = re.search(r'conversationID="([0-9a-f-]{36})"', line)
+                        if c and cur_model:
+                            per_file[c.group(1)] = cur_model
+                    elif "Print mode: conversation=" in line:
+                        c = re.search(r"conversation=([0-9a-f-]{36})", line)
+                        if c and cur_model:
+                            per_file[c.group(1)] = cur_model
+                    elif "Model ID " in line and "not in local config" in line:
+                        m = re.search(r"Model ID (\S+) not in local config", line)
+                        if m:
+                            cur_model = m.group(1)
+        except OSError:
+            per_file = {}
+        with _AG_CLI_LOG_LOCK:
+            cache[lp] = (key, per_file)
+        dirty = True
+
+    with _AG_CLI_LOG_LOCK:
+        for p in [k for k in cache if k not in live]:
+            cache.pop(p, None)
+            dirty = True
+        if dirty or not _AG_CLI_LOG_MEM["cid_models"]:
+            merged = {}
+            for _, lp, _ in file_stats:
+                item = cache.get(lp)
+                if item and item[1]:
+                    merged.update(item[1])
+            _AG_CLI_LOG_MEM["cid_models"] = merged
+        return dict(_AG_CLI_LOG_MEM["cid_models"])
+
+
+def _ag_cli_model_for_cid(cid):
+    """按 conversation_id 查 antigravity-cli 日志记录的模型名。"""
+    if not cid:
+        return ""
+    return _ag_cli_cid_models().get(cid, "")
+
+
+def _ag_find_transcript(cid):
+    """在 IDE 与 CLI 两个 brain 目录中定位会话 transcript.jsonl。"""
+    for bdir, is_cli in ((_AG_BRAIN_DIR, False), (_AG_CLI_BRAIN_DIR, True)):
+        if not bdir:
+            continue
+        tr_path = os.path.join(bdir, cid, ".system_generated", "logs", "transcript.jsonl")
+        try:
+            st = os.stat(tr_path)
+            return tr_path, st, is_cli
+        except OSError:
+            continue
+    return None, None, False
+
+
+def _antigravity_parse_transcript(log_path, cid, is_cli=False):
+    """解析单个 Antigravity（IDE/CLI）会话的 transcript.jsonl 为逐事件行。"""
     rows = []
     model_raw = ""
     try:
@@ -2389,7 +2580,7 @@ def _antigravity_parse_transcript(log_path, cid):
     except Exception:
         pass
     if not model_raw:
-        model_raw = _get_ag_default_model()
+        model_raw = _ag_cli_model_for_cid(cid) if is_cli else _get_ag_default_model()
     model_name = _resolve_ag_model(model_raw)
 
     try:
@@ -2405,10 +2596,16 @@ def _antigravity_parse_transcript(log_path, cid):
                     if not cat:
                         continue
                     ts = int(datetime.datetime.fromisoformat(cat.replace("Z", "+00:00")).timestamp())
+                    row_m_raw = d.get("model")
+                    row_model = (
+                        _resolve_ag_model(row_m_raw)
+                        if isinstance(row_m_raw, str) and row_m_raw.strip()
+                        else model_name
+                    )
                     rows.append({
                         "ts": ts,
                         "app": "antigravity",
-                        "model": model_name,
+                        "model": row_model,
                         "input": int(d.get("input_tokens") or 0),
                         "output": int(d.get("output_tokens") or 0),
                         "cache_read": int(d.get("cache_read_tokens") or 0),
@@ -2426,35 +2623,38 @@ def _antigravity_parse_transcript(log_path, cid):
 
 
 def _antigravity_native_rows(since_ts=None):
-    """Antigravity 本机逐条调用（读 brain/*/transcript.jsonl，带 per-file mtime 缓存）。"""
-    if not os.path.isdir(_AG_BRAIN_DIR):
+    """Antigravity 本机逐条调用（扫 IDE + CLI brain/*/transcript.jsonl，带 per-file mtime 缓存）。"""
+    brain_dirs = [(d, is_cli) for d, is_cli in ((_AG_BRAIN_DIR, False), (_AG_CLI_BRAIN_DIR, True))
+                  if d and os.path.isdir(d)]
+    if not brain_dirs:
         return []
     cache = _AG_NATIVE_MEM["files"]
     live = set()
-    try:
-        entries = list(os.scandir(_AG_BRAIN_DIR))
-    except OSError:
-        return []
 
-    for entry in entries:
-        if not entry.is_dir():
-            continue
-        log_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+    for bdir, is_cli in brain_dirs:
         try:
-            st = os.stat(log_path)
+            entries = list(os.scandir(bdir))
         except OSError:
             continue
-        live.add(log_path)
-        if since_ts and st.st_mtime < since_ts:
-            continue
-        key = (st.st_size, int(st.st_mtime))
-        with _AG_NATIVE_LOCK:
-            hit = cache.get(log_path)
-            if hit and hit[0] == key:
+        for entry in entries:
+            if not entry.is_dir():
                 continue
-        rows = _antigravity_parse_transcript(log_path, entry.name)
-        with _AG_NATIVE_LOCK:
-            cache[log_path] = (key, rows)
+            log_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+            try:
+                st = os.stat(log_path)
+            except OSError:
+                continue
+            live.add(log_path)
+            if since_ts and st.st_mtime < since_ts:
+                continue
+            key = (st.st_size, int(st.st_mtime))
+            with _AG_NATIVE_LOCK:
+                hit = cache.get(log_path)
+                if hit and hit[0] == key:
+                    continue
+            rows = _antigravity_parse_transcript(log_path, entry.name, is_cli=is_cli)
+            with _AG_NATIVE_LOCK:
+                cache[log_path] = (key, rows)
 
     with _AG_NATIVE_LOCK:
         for p in [k for k in cache if k not in live]:
@@ -2468,18 +2668,95 @@ def _antigravity_native_rows(since_ts=None):
     return out
 
 
-def antigravity_tokens(days=None, max_conversations=30, since=None):
-    """Antigravity 真实 token 用量（本地 LS RPC + 本地 DB 全量历史）。
+def _ag_agg_from_transcript(cid, mtime, title, fallback_model=""):
+    """LS RPC 不可用时，从本机 IDE/CLI brain/<cid>/transcript.jsonl 兜底聚合会话模型与用量。"""
+    tr_path, st, is_cli = _ag_find_transcript(cid)
+    if not tr_path:
+        return None
+    calls = 0
+    steps = 0
+    inp = out = cache_r = 0
+    byday = {}
+    models = {}
+    fb = fallback_model or ""
+    try:
+        with open(tr_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if "PLANNER_RESPONSE" not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if d.get("type") != "PLANNER_RESPONSE":
+                    continue
+                steps += 1
+                i = int(d.get("input_tokens") or 0)
+                o = int(d.get("output_tokens") or 0)
+                cr = int(d.get("cache_read_tokens") or 0)
+                if i == 0 and o == 0 and cr == 0:
+                    continue
+                calls += 1
+                inp += i
+                out += o
+                cache_r += cr
+                cat = d.get("created_at") or ""
+                day = ""
+                if cat:
+                    try:
+                        day = datetime.datetime.fromisoformat(
+                            cat.replace("Z", "+00:00")
+                        ).astimezone().strftime("%Y-%m-%d")
+                    except Exception:
+                        day = cat[:10]
+                if day:
+                    b = byday.setdefault(day, [0, 0, 0, 0])
+                    b[0] += 1
+                    b[1] += i
+                    b[2] += o
+                    b[3] += cr
+                rm = d.get("model")
+                if isinstance(rm, str) and rm.strip():
+                    mname = rm.strip()
+                else:
+                    if not fb:
+                        if is_cli:
+                            fb = _ag_cli_model_for_cid(cid) or "Gemini (Antigravity)"
+                        else:
+                            fb = _get_ag_default_model() or "(unknown)"
+                    mname = fb
+                me = models.setdefault(mname, [0, 0, 0, 0])
+                me[0] += 1
+                me[1] += i
+                me[2] += o
+                me[3] += cr
+    except OSError:
+        return None
+    if calls == 0:
+        return None
+    return {
+        "mtime": mtime, "summary": (title or ""),
+        "steps": steps, "calls": calls,
+        "input": inp, "output": out, "cache_read": cache_r,
+        "byday": byday, "models": models,
+        "source": "transcript",
+        "tr_key": [st.st_size, int(st.st_mtime)],
+    }
 
-    权威会话源：`~/.gemini/antigravity/conversation_summaries.db`（记录全量会话）
-    记账源：本地 LS `GetCascadeTrajectorySteps` 返回每步真实 modelUsage。
+
+def antigravity_tokens(days=None, max_conversations=30, since=None):
+    """Antigravity 真实 token 用量（本地 LS RPC + 本机 IDE/CLI transcript 兜底 + 本地 DB 全量历史）。
+
+    权威会话源：`~/.gemini/antigravity/conversation_summaries.db`（含桌面端与 CLI 全量会话）
+    记账源：优先本地 LS `GetCascadeTrajectorySteps`；LS 离线或鉴权受限（如 401）时降级直读 IDE/CLI `transcript.jsonl`。
     缓存：按 (conversation_id, last_modified_time) 持久化在 `antigravity_agg.json`。
-    优雅降级：LS 离线时无缝读取全量持久化历史缓存，不灰显或丢失指标。
+    优雅降级：LS 离线时无缝读取全量持久化历史缓存与本地 transcript，不灰显或丢失指标。
     """
+    import urllib.error
     cache = _ag_load_cache()
     changed = False
 
-    # LS 在线状态（离线只能读缓存）
+    # LS 在线状态（离线只能读缓存/transcript）
     ls_alive = False
     try:
         port, token = _ls_info()
@@ -2512,59 +2789,82 @@ def antigravity_tokens(days=None, max_conversations=30, since=None):
         except Exception:
             pass
 
-    # 逐会话取步级记账（带抓取预算）
-    if ls_alive and conv_items:
+    # 逐会话取步级记账（近期会话优先 LS RPC；离线/超窗会话直读本机 IDE/CLI transcript.jsonl）
+    if conv_items:
         fetch_budget = 10
-        for cid, mtime, title in conv_items[:max_conversations]:
+        for idx, (cid, mtime, title) in enumerate(conv_items):
             c = cache.get(cid)
             if c and c.get("mtime") == mtime:
-                continue
-            if fetch_budget <= 0:
-                break
-            try:
-                steps = _ls_call("GetCascadeTrajectorySteps", {"cascadeId": cid},
-                                 timeout=15).get("steps", [])
-            except Exception:
-                continue
-            calls = 0
-            inp = out = cache_r = 0
-            byday = {}
-            models = {}
-            for st in steps:
-                md = st.get("metadata") or {}
-                mu = md.get("modelUsage")
-                if not mu:
+                if c.get("source") != "transcript":
                     continue
-                calls += 1
-                i = int(mu.get("inputTokens") or 0)
-                o = int(mu.get("outputTokens") or 0)
-                cr = int(mu.get("cacheReadTokens") or 0)
-                inp += i
-                out += o
-                cache_r += cr
-                day = (md.get("createdAt") or "")[:10]
-                if day:
-                    b = byday.setdefault(day, [0, 0, 0, 0])
-                    b[0] += 1
-                    b[1] += i
-                    b[2] += o
-                    b[3] += cr
-                gm = md.get("generatorModel")
-                name = gm if isinstance(gm, str) else mu.get("model") or "(unknown)"
-                m_entry = models.setdefault(name, [0, 0, 0, 0])
-                m_entry[0] += 1
-                m_entry[1] += i
-                m_entry[2] += o
-                m_entry[3] += cr
+                _, st_tr, _ = _ag_find_transcript(cid)
+                if not st_tr or [st_tr.st_size, int(st_tr.st_mtime)] == c.get("tr_key"):
+                    continue
 
-            cache[cid] = {
-                "mtime": mtime, "summary": (title or ""),
-                "steps": len(steps), "calls": calls,
-                "input": inp, "output": out, "cache_read": cache_r,
-                "byday": byday, "models": models,
-            }
-            changed = True
-            fetch_budget -= 1
+            steps = None
+            if idx < max_conversations and ls_alive and fetch_budget > 0:
+                try:
+                    steps = _ls_call("GetCascadeTrajectorySteps", {"cascadeId": cid},
+                                     timeout=15).get("steps", [])
+                except urllib.error.HTTPError as e:
+                    if e.code in (401, 403):
+                        ls_alive = False
+                except Exception:
+                    pass
+
+            if steps is not None:
+                calls = 0
+                inp = out = cache_r = 0
+                byday = {}
+                models = {}
+                for st in steps:
+                    md = st.get("metadata") or {}
+                    mu = md.get("modelUsage")
+                    if not mu:
+                        continue
+                    calls += 1
+                    i = int(mu.get("inputTokens") or 0)
+                    o = int(mu.get("outputTokens") or 0)
+                    cr = int(mu.get("cacheReadTokens") or 0)
+                    inp += i
+                    out += o
+                    cache_r += cr
+                    day = (md.get("createdAt") or "")[:10]
+                    if day:
+                        b = byday.setdefault(day, [0, 0, 0, 0])
+                        b[0] += 1
+                        b[1] += i
+                        b[2] += o
+                        b[3] += cr
+                    gm = md.get("generatorModel")
+                    name = gm if isinstance(gm, str) else mu.get("model") or "(unknown)"
+                    m_entry = models.setdefault(name, [0, 0, 0, 0])
+                    m_entry[0] += 1
+                    m_entry[1] += i
+                    m_entry[2] += o
+                    m_entry[3] += cr
+
+                if calls > 0:
+                    cache[cid] = {
+                        "mtime": mtime, "summary": (title or ""),
+                        "steps": len(steps), "calls": calls,
+                        "input": inp, "output": out, "cache_read": cache_r,
+                        "byday": byday, "models": models,
+                    }
+                    changed = True
+                    fetch_budget -= 1
+                    continue
+
+            fb_model = ""
+            if c and isinstance(c.get("models"), dict) and c["models"]:
+                def _fb_w(m):
+                    v = c["models"].get(m)
+                    return v[0] if isinstance(v, (list, tuple)) else (v or 0)
+                fb_model = max(c["models"], key=_fb_w)
+            agg = _ag_agg_from_transcript(cid, mtime, title, fallback_model=fb_model)
+            if agg and agg.get("calls", 0) > 0:
+                cache[cid] = agg
+                changed = True
 
     if changed:
         _ag_save_cache(cache)

@@ -33,10 +33,12 @@ import re
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # 基础目录与系统主目录
@@ -490,10 +492,257 @@ def launch_antigravity_desktop() -> bool:
 
 
 # ==========================================
+# 实时官方配额 (RetrieveUserQuotaSummary)
+# ==========================================
+
+_AG_QUOTA_CACHE: dict[str, tuple[float, dict]] = {}
+_AG_QUOTA_LOCK = threading.Lock()
+_AG_CLOUDCODE_ENDPOINTS = [
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+    "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+]
+
+
+def _fetch_remote_quota_for_token(token: str, retries: int = 2) -> dict | None:
+    """直接使用 access_token 向 Google Cloud Code 配额端点请求 RetrieveUserQuotaSummary。"""
+    if not token or not isinstance(token, str):
+        return None
+    opener = _build_proxy_opener()
+    body = json.dumps({"project": "aicode-consumers"}).encode("utf-8")
+    for attempt in range(retries):
+        for endpoint in _AG_CLOUDCODE_ENDPOINTS:
+            req = urllib.request.Request(
+                endpoint,
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "antigravity/2.34.0",
+                },
+                method="POST"
+            )
+            try:
+                with opener.open(req, timeout=8) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        return data.get("response") or data
+            except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    return None
+            except Exception:
+                pass
+        time.sleep(0.3)
+    return None
+
+
+def parse_quota_summary(raw_data: dict | None) -> dict:
+    """结构化解析 Antigravity 官方配额各组窗口百分比、重置时间与描述。"""
+    if not isinstance(raw_data, dict):
+        return {}
+    groups = raw_data.get("groups", [])
+    res = {
+        "gemini_5h_pct": None,
+        "gemini_5h_reset": None,
+        "gemini_5h_reset_epoch": None,
+        "gemini_5h_desc": "",
+        "gemini_weekly_pct": None,
+        "gemini_weekly_reset": None,
+        "gemini_weekly_reset_epoch": None,
+        "gemini_weekly_desc": "",
+        "tp_5h_pct": None,
+        "tp_5h_reset": None,
+        "tp_5h_reset_epoch": None,
+        "tp_weekly_pct": None,
+        "tp_weekly_reset": None,
+        "tp_weekly_reset_epoch": None,
+    }
+    for g in groups:
+        dname = (g.get("displayName") or "").lower()
+        buckets = g.get("buckets", [])
+        is_gemini = "gemini" in dname
+        is_3p = "claude" in dname or "gpt" in dname or "3p" in dname
+        for b in buckets:
+            bid = (b.get("bucketId") or "").lower()
+            bname = (b.get("displayName") or "").lower()
+            bwin = (b.get("window") or "").lower()
+            frac = b.get("remainingFraction")
+            pct = round(frac * 100, 1) if frac is not None else None
+            reset_time = b.get("resetTime")
+            reset_epoch = None
+            if reset_time:
+                try:
+                    reset_epoch = int(datetime.fromisoformat(reset_time.replace("Z", "+00:00")).timestamp())
+                except Exception:
+                    pass
+            desc = b.get("description") or ""
+
+            is_5h = bwin == "5h" or bid.endswith("-5h") or "5h" in bid or "five" in bname
+            is_weekly = bwin == "weekly" or bid.endswith("-weekly") or "weekly" in bid or "week" in bname
+
+            if is_gemini:
+                if is_5h:
+                    res["gemini_5h_pct"] = pct
+                    res["gemini_5h_reset"] = reset_time
+                    res["gemini_5h_reset_epoch"] = reset_epoch
+                    res["gemini_5h_desc"] = desc
+                elif is_weekly:
+                    res["gemini_weekly_pct"] = pct
+                    res["gemini_weekly_reset"] = reset_time
+                    res["gemini_weekly_reset_epoch"] = reset_epoch
+                    res["gemini_weekly_desc"] = desc
+            elif is_3p:
+                if is_5h:
+                    res["tp_5h_pct"] = pct
+                    res["tp_5h_reset"] = reset_time
+                    res["tp_5h_reset_epoch"] = reset_epoch
+                elif is_weekly:
+                    res["tp_weekly_pct"] = pct
+                    res["tp_weekly_reset"] = reset_time
+                    res["tp_weekly_reset_epoch"] = reset_epoch
+    return res
+
+
+def get_antigravity_quota(profile_id: str | None = None, force: bool = False) -> dict:
+    """获取指定预设或当前活跃账号的 Antigravity 实时额度（含 Gemini/3P 5h与周度限额及精确重置时间）。"""
+    matrix = load_profiles_data()
+    profiles = matrix.get("profiles", [])
+    target_profile = None
+
+    if profile_id:
+        target_clean = str(profile_id).strip()
+        for p in profiles:
+            if p.get("id") == target_clean or p.get("name") == target_clean or (p.get("email") or "").lower() == target_clean.lower():
+                target_profile = p
+                break
+    else:
+        active_id = matrix.get("active_profile_id")
+        if active_id:
+            for p in profiles:
+                if p.get("id") == active_id:
+                    target_profile = p
+                    break
+        if not target_profile:
+            raw_cred = read_raw_credential()
+            if raw_cred:
+                target_profile = {
+                    "id": "current_active",
+                    "name": "当前活跃客户端",
+                    "email": parse_cred_info(raw_cred).get("email") or "active",
+                    "credential": raw_cred
+                }
+
+    if not target_profile or not target_profile.get("credential"):
+        return {"ok": False, "id": profile_id, "error": "未找到有效账号或凭据为空"}
+
+    pid = target_profile.get("id") or "unknown"
+    cache_key = pid
+    now = time.time()
+
+    if not force:
+        with _AG_QUOTA_LOCK:
+            cached = _AG_QUOTA_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < 60:
+                return cached[1]
+
+    cred = target_profile.get("credential") or {}
+    matrix_dirty = False
+
+    # 若 access_token 临期或已过期，自动用 1// RT 续期
+    ref_cred, did_ref = refresh_credential_if_needed(cred, min_minutes=5)
+    if did_ref and ref_cred:
+        cred = ref_cred
+        target_profile["credential"] = cred
+        matrix_dirty = True
+
+    token_obj = cred.get("token") or {}
+    access_token = token_obj.get("access_token", "")
+    refresh_token = token_obj.get("refresh_token", "")
+
+    # 若无 access_token 但有 RT，主动换取
+    if not access_token and refresh_token:
+        ex_res = exchange_rt_for_tokens(refresh_token)
+        if ex_res.get("ok") and isinstance(ex_res.get("credential"), dict):
+            cred = ex_res["credential"]
+            target_profile["credential"] = cred
+            access_token = cred.get("token", {}).get("access_token", "")
+            matrix_dirty = True
+
+    if not access_token or access_token.startswith("mock") or access_token.startswith("tok_") or access_token == "acc_tok":
+        return {"ok": False, "id": pid, "error": "模拟测试令牌"}
+
+    # 发起配额查询
+    raw_data = _fetch_remote_quota_for_token(access_token)
+    if raw_data is None and refresh_token:
+        ex_res = exchange_rt_for_tokens(refresh_token)
+        if ex_res.get("ok") and isinstance(ex_res.get("credential"), dict):
+            cred = ex_res["credential"]
+            target_profile["credential"] = cred
+            access_token = cred.get("token", {}).get("access_token", "")
+            matrix_dirty = True
+            raw_data = _fetch_remote_quota_for_token(access_token)
+
+    if matrix_dirty:
+        save_profiles_data(matrix)
+        if target_profile.get("is_active"):
+            write_raw_credential(cred)
+
+    if raw_data:
+        parsed = parse_quota_summary(raw_data)
+        res = {
+            "ok": True,
+            "id": pid,
+            "name": target_profile.get("name"),
+            "email": target_profile.get("email") or parse_cred_info(cred).get("email"),
+            "summary": parsed,
+            "raw_groups": raw_data.get("groups", []),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at_local": time.strftime("%H:%M:%S")
+        }
+        with _AG_QUOTA_LOCK:
+            _AG_QUOTA_CACHE[cache_key] = (now, res)
+        return res
+    else:
+        with _AG_QUOTA_LOCK:
+            cached = _AG_QUOTA_CACHE.get(cache_key)
+            if cached:
+                cached_res = dict(cached[1])
+                cached_res["stale"] = True
+                return cached_res
+        return {
+            "ok": False,
+            "id": pid,
+            "name": target_profile.get("name"),
+            "email": target_profile.get("email"),
+            "error": "获取官方配额失败（网络超时或账号未授权）",
+            "updated_at_local": time.strftime("%H:%M:%S")
+        }
+
+
+def get_all_antigravity_quotas(force: bool = False) -> dict:
+    """并发获取账号矩阵中所有预设的实时官方配额与重置时间。"""
+    matrix = load_profiles_data()
+    profiles = matrix.get("profiles", [])
+    if not profiles:
+        return {"ok": True, "quotas": {}}
+
+    quotas = {}
+    with ThreadPoolExecutor(max_workers=min(5, len(profiles))) as pool:
+        future_map = {pool.submit(get_antigravity_quota, p["id"], force): p["id"] for p in profiles}
+        for fut in future_map:
+            pid = future_map[fut]
+            try:
+                quotas[pid] = fut.result(timeout=15)
+            except Exception as e:
+                quotas[pid] = {"ok": False, "id": pid, "error": str(e)}
+
+    return {"ok": True, "quotas": quotas}
+
+
+# ==========================================
 # 专区核心 API 业务
 # ==========================================
 
-def get_antigravity_status() -> dict:
+def get_antigravity_status(include_quotas: bool = True, force_quota: bool = False) -> dict:
     """获取 Antigravity 专区全量状态：当前活跃账号、矩阵预设列表、配额与客户端状态。"""
     raw_cred = read_raw_credential()
     raw_cred, refreshed_active = refresh_credential_if_needed(raw_cred, min_minutes=5)
@@ -532,17 +781,39 @@ def get_antigravity_status() -> dict:
     if matrix_dirty:
         save_profiles_data(matrix)
 
-    # 尝试拉取配额
-    quota_data = None
-    if proc_info.get("isRunning"):
-        quota_data = get_quota_summary(timeout=2)
+    # 逐账号采集或读取实时官方配额与重置时间
+    if include_quotas and profiles:
+        all_quotas = get_all_antigravity_quotas(force=force_quota).get("quotas", {})
+        for p in profiles:
+            p["quota"] = all_quotas.get(p["id"])
+
+    # 当前活跃账号配额（用于顶部控制台快捷展示）
+    active_quota = None
+    if active_pid:
+        for p in profiles:
+            if p["id"] == active_pid and p.get("quota") and p["quota"].get("ok"):
+                active_quota = p["quota"]
+                break
+
+    # 若未命中活跃账号配额且本地 IDE 正在运行，尝试本地 LS 探针兜底
+    if not active_quota and proc_info.get("isRunning"):
+        ls_quota = get_quota_summary(timeout=2)
+        if ls_quota:
+            active_quota = {
+                "ok": True,
+                "summary": parse_quota_summary(ls_quota),
+                "raw_groups": ls_quota.get("groups", [])
+            }
+
+    legacy_quota = active_quota.get("raw_groups") if active_quota else None
 
     return {
         "ok": True,
         "active_profile_id": active_pid,
         "current_active": current_active,
         "profiles": profiles,
-        "quota": quota_data
+        "quota": legacy_quota,
+        "active_quota": active_quota
     }
 
 

@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="dsh.css">
   <link rel="stylesheet" href="ag.css">
   <link rel="stylesheet" href="games.css">
+  <link rel="stylesheet" href="agent_monitor.css">
 </head>
 <body>
   <!-- 自定义背景层：固定定位、负 z-index，恒在所有内容之下（样式见 style.css #xyBgLayer） -->
@@ -64,6 +65,7 @@
         <div class="nav-group" data-navgroup="agent">Agent 专区</div>
         <a title="OpenAI 专区" href="#/agent/codex" class="nav-item" data-route="#/agent/codex"><i class="nav-letter" aria-hidden="true">O</i><span>OpenAI 专区</span></a>
         <a title="Antigravity 专区" href="#/agent/antigravity" class="nav-item" data-route="#/agent/antigravity"><i class="nav-letter duo" aria-hidden="true">AG</i><span>Antigravity 专区</span></a>
+        <a title="Agent 实时监控" href="#/agent/monitor" class="nav-item" data-route="#/agent/monitor"><i class="ph ph-activity"></i><span>实时监控</span></a>
         <div class="nav-group" data-navgroup="games">游戏专区</div>
         <a title="Epic 喜加一" href="#/games" class="nav-item" data-route="#/games"><i class="ph ph-game-controller"></i><span>Epic喜加一</span></a>
         <div class="nav-group" data-navgroup="tools">实用工具</div>
@@ -689,7 +691,7 @@
             <span class="ph-ico"><i class="ph ph-planet"></i></span>
             <div>
               <h2>Antigravity 专区</h2>
-              <p class="ph-desc">Google Antigravity 桌面端多账号独立登录态管家，一键极速冷切换、刷新令牌 (RT) 快速导入与实时配额监控。</p>
+              <p class="ph-desc">Google Antigravity 桌面端多账号登录态管家 · 官方实时配额探针与精确重置倒计时 · 一键极速冷切换</p>
             </div>
             <div class="ph-acts">
               <button class="btn-ghost" id="btnAgRefresh" title="刷新 Antigravity 状态与实时配额"><i class="ph ph-arrows-clockwise"></i><span>刷新状态</span></button>
@@ -698,74 +700,148 @@
             </div>
           </div>
 
-          <div class="hud-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px;">
-            <!-- 当前活跃账号卡片 -->
-            <div class="hud-card" style="padding:18px;border-radius:12px;background:var(--bg-card, rgba(255,255,255,0.03));border:1px solid var(--border-color, rgba(255,255,255,0.08));display:flex;flex-direction:column;justify-content:space-between;">
-              <div>
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-                  <h3 style="margin:0;font-size:16px;font-weight:600;"><i class="ph ph-user-check" style="margin-right:6px;color:#38bdf8;"></i>当前活跃账号</h3>
-                  <div style="display:flex;gap:6px;align-items:center;">
-                    <span class="hud-badge online" id="agProcessBadge">检测中</span>
-                    <span class="hud-badge online" id="agActiveBadge">活跃中</span>
-                  </div>
-                </div>
-                <div style="font-size:14px;line-height:1.8;">
-                  <div><strong>当前邮箱：</strong><span id="agActiveEmail" style="color:#38bdf8;font-weight:600;">读取中…</span></div>
-                  <div><strong>认证方式：</strong><span id="agActiveAuthMethod">--</span></div>
-                  <div><strong>Token 状态：</strong><span id="agActiveTokenExp">--</span></div>
-                  <div><strong>刷新令牌 (RT)：</strong><span id="agActiveRefresh">--</span></div>
-                </div>
+          <!-- 控制台遥测卡 (Cockpit Telemetry Console) -->
+          <div class="hud-proxy-telemetry-card qc-console ag-console">
+            <div class="telemetry-header">
+              <div class="telemetry-title">
+                <span class="hud-pulse-dot" id="agPulseDot"></span>
+                <span>Antigravity 专区 · 遥测控制台</span>
+                <span class="ag-console-sub">Google OAuth 2.0 凭据 · CloudCode-PA 官方配额直连</span>
               </div>
-              <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border-color, rgba(255,255,255,0.06));display:flex;gap:8px;">
-                <button class="btn-ghost sm" id="btnAgSaveActiveInline" style="font-size:12px;flex:1;"><i class="ph ph-bookmark-simple"></i> 存入账号库</button>
-                <button class="btn-ghost sm" id="btnAgRestartClient" style="font-size:12px;" title="优雅重启 Antigravity 客户端"><i class="ph ph-arrows-clockwise"></i> 重启 IDE</button>
+              <div class="telemetry-badges">
+                <span class="hud-badge offline" id="agProcessBadge">IDE 检测中</span>
+                <span class="hud-badge online" id="agActiveBadge">凭据检测中</span>
+                <span class="hud-badge" id="agQuotaStatusBadge">配额探针就绪</span>
+                <span class="hud-badge" id="agPoolHealthBadge">号池就绪 --</span>
               </div>
             </div>
 
-            <!-- 一键快速切换操作区 -->
-            <div class="hud-card" style="padding:18px;border-radius:12px;background:var(--bg-card, rgba(255,255,255,0.03));border:1px solid var(--border-color, rgba(255,255,255,0.08));">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-                <h3 style="margin:0;font-size:16px;font-weight:600;"><i class="ph ph-lightning" style="margin-right:6px;color:#f59e0b;"></i>一键极速切换</h3>
-                <span style="font-size:12px;opacity:0.7;">自动回写最新凭据 + 冷启动</span>
+            <div class="qc-tiles qc-tiles-5">
+              <!-- Tile 1: 活跃会话账号 -->
+              <div class="qc-tile">
+                <div class="qc-tile-label">当前活跃登录态（桌面端）</div>
+                <div class="qc-tile-main">
+                  <span id="agActiveEmail" style="color:#38bdf8;font-size:13.5px;max-width:180px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="点击复制邮箱">读取中…</span>
+                  <span class="acc-plan-tag" id="agActiveAuthMethod">Pro</span>
+                </div>
+                <div class="qc-tile-sub" id="agActiveTokenExp">Token: 检查中…</div>
               </div>
-              <div id="agQuickSwitchList" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;max-height:190px;overflow-y:auto;">
-                <div style="font-size:13px;opacity:0.6;padding:12px;text-align:center;">正在读取账号矩阵…</div>
+
+              <!-- Tile 2: 活跃号 Gemini 5h 额度 -->
+              <div class="qc-tile">
+                <div class="qc-tile-label">
+                  <span>当前号 · 5h 并发限额</span>
+                  <span id="agActive5hBadge" class="ag-reset-pill" style="margin-left:auto;">--</span>
+                </div>
+                <div class="qc-tile-main">
+                  <span id="agActive5hPct" style="font-family:var(--font-mono);font-size:17px;font-weight:700;">--%</span>
+                </div>
+                <div class="hud-progress-bar-bg" style="margin-top:4px;">
+                  <div class="hud-progress-bar-fill" id="agActive5hBar" style="width: 0%; background: #10b981;"></div>
+                </div>
+                <div class="qc-tile-sub" id="agActive5hReset">重置时刻: --</div>
               </div>
-              <div id="agSwitchResult" style="margin-top:10px;font-size:13px;color:#10b981;min-height:18px;"></div>
+
+              <!-- Tile 3: 活跃号 Gemini 周度限额 -->
+              <div class="qc-tile">
+                <div class="qc-tile-label">
+                  <span>当前号 · 周度限额</span>
+                  <span id="agActiveWeeklyBadge" class="ag-reset-pill" style="margin-left:auto;">--</span>
+                </div>
+                <div class="qc-tile-main">
+                  <span id="agActiveWeeklyPct" style="font-family:var(--font-mono);font-size:17px;font-weight:700;">--%</span>
+                </div>
+                <div class="hud-progress-bar-bg" style="margin-top:4px;">
+                  <div class="hud-progress-bar-fill" id="agActiveWeeklyBar" style="width: 0%; background: #38bdf8;"></div>
+                </div>
+                <div class="qc-tile-sub" id="agActiveWeeklyReset">重置日期: --</div>
+              </div>
+
+              <!-- Tile 4: 号池 5h 可用度 -->
+              <div class="qc-tile">
+                <div class="qc-tile-label">号池 5h 额度就绪</div>
+                <div class="qc-tile-main" id="agPoolReadySummary">
+                  --/-- <span class="qc-unit">可用</span>
+                </div>
+                <div class="hud-progress-bar-bg" style="margin-top:4px;">
+                  <div class="hud-progress-bar-fill" id="agPoolReadyBar" style="width: 0%; background: #a855f7;"></div>
+                </div>
+                <div class="qc-tile-sub" id="agPoolReadyDesc">随时 1-Click 零冲突换号接力</div>
+              </div>
+
+              <!-- Tile 5: 快捷运维 -->
+              <div class="qc-tile" style="display:flex;flex-direction:column;justify-content:space-between;">
+                <div class="qc-tile-label">快捷运维与接力</div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
+                  <button class="btn-ghost sm" id="btnAgRestartClient" style="font-size:11.5px;padding:3px 8px;" title="优雅重启 Antigravity 客户端"><i class="ph ph-arrows-clockwise"></i> 重启 IDE</button>
+                  <button class="btn-ghost sm" id="btnAgSaveActiveInline" style="font-size:11.5px;padding:3px 8px;" title="将当前客户端已登录态存入账号库"><i class="ph ph-bookmark-simple"></i> 存入矩阵</button>
+                </div>
+                <div class="qc-tile-sub" id="agSwitchResult" style="color:#10b981;min-height:16px;"></div>
+              </div>
             </div>
           </div>
 
-          <!-- 实时官方配额 (Language Server Quota) -->
-          <div class="hud-card" style="padding:16px 18px;border-radius:12px;background:var(--bg-card, rgba(255,255,255,0.03));border:1px solid var(--border-color, rgba(255,255,255,0.08));margin-bottom:16px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
-              <div>
-                <h3 style="margin:0;font-size:15px;font-weight:600;display:flex;align-items:center;gap:6px;">
-                  <i class="ph ph-chart-donut" style="color:#a855f7;font-size:17px;"></i>当前账号实时官方配额 (Language Server Quota)
-                </h3>
-                <p style="margin:4px 0 0;font-size:12px;opacity:0.7;">直连本地 Antigravity 语言服务器接口，实时读取 5 小时并发限制与周限额重置进度。</p>
+          <!-- 核心：账号矩阵与多账号实时配额看板 -->
+          <div class="qc-card ag-matrix-card">
+            <div class="qc-head">
+              <span class="t"><i class="ph ph-users-three" style="color:#38bdf8;"></i><span>账号矩阵与实时配额 (Matrix & Live Quotas)</span></span>
+              <span class="sub">独立直连 Google 配额端点采集 5h 与周度剩余率及重置倒计时 · 绿色即切即用</span>
+              <div class="right ag-matrix-toolbar">
+                <div class="ag-view-toggle">
+                  <button type="button" class="ag-view-btn is-active" id="btnAgViewCards" title="卡片视图"><i class="ph ph-squares-four"></i><span>卡片</span></button>
+                  <button type="button" class="ag-view-btn" id="btnAgViewTable" title="详细表格视图"><i class="ph ph-table"></i><span>表格</span></button>
+                </div>
+                <div style="position:relative;display:flex;align-items:center;">
+                  <input type="text" class="hud-search-input" id="agSearchInput" placeholder="过滤账号/邮箱..." style="padding:4px 26px 4px 8px;font-size:12px;width:150px;">
+                  <i class="ph ph-magnifying-glass" style="position:absolute;right:8px;opacity:0.5;pointer-events:none;"></i>
+                </div>
+                <span class="qc-unit" id="agMatrixCount">共 0 个预设</span>
+                <button class="btn-ghost sm" id="btnAgRefreshAllQuotas" title="立即刷新全部账号实时配额"><i class="ph ph-arrows-clockwise"></i><span>刷新配额</span></button>
               </div>
-              <span id="agQuotaStatusText" style="font-size:12px;opacity:0.7;">检查配额中…</span>
             </div>
 
-            <div id="agQuotaBarsGrid" style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
-              <div style="padding:12px;text-align:center;font-size:13px;opacity:0.6;grid-column:1/-1;">正在读取本地语言服务器配额…</div>
+            <!-- 卡片视图容器 -->
+            <div id="agCardsView" class="ag-card-grid">
+              <div style="padding:24px;text-align:center;font-size:13px;opacity:0.6;grid-column:1/-1;">正在读取账号矩阵与配额…</div>
+            </div>
+
+            <!-- 详细表格视图容器 (默认隐藏) -->
+            <div id="agTableView" class="hud-table-wrapper" style="display:none;">
+              <table class="hud-table qc-live-table">
+                <thead>
+                  <tr>
+                    <th style="width:110px;">排序</th>
+                    <th style="width:80px;">状态</th>
+                    <th>预设名称</th>
+                    <th>绑定邮箱</th>
+                    <th style="min-width:180px;">Gemini 5h 限额 & 重置倒计时</th>
+                    <th style="min-width:170px;">Gemini 周度限额</th>
+                    <th style="min-width:130px;">Claude/GPT (3P)</th>
+                    <th>Token 时效</th>
+                    <th>备注</th>
+                    <th style="text-align:right;min-width:180px;">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="agProfilesBody">
+                  <tr><td colspan="10" style="padding:16px;text-align:center;opacity:0.6;">正在加载账号矩阵…</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="qc-foot">
+              <span>提示：点击任意账号的「⚡ 一键切换」即可自动暂存当前 Token 并原子冷切换拉起 Antigravity；5h 额度打光（红条 0%）时请在客户端停止生成并切换到绿色满血账号。</span>
             </div>
           </div>
 
           <!-- 换号断点接力 · 快捷提示词 -->
-          <div class="hud-card" style="padding:16px 18px;border-radius:12px;background:var(--bg-card, rgba(255,255,255,0.03));border:1px solid var(--border-color, rgba(255,255,255,0.08));margin-bottom:16px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
-              <div>
-                <h3 style="margin:0;font-size:15px;font-weight:600;display:flex;align-items:center;gap:6px;">
-                  <i class="ph ph-chat-circle-dots" style="color:#38bdf8;font-size:17px;"></i>换号断点接力 · 快捷提示词
-                </h3>
-                <p style="margin:4px 0 0;font-size:12px;opacity:0.7;">5h 额度打光中断时，先在 Antigravity 客户端停止生成并完成切号，再一键复制以下接力词：</p>
-              </div>
+          <div class="qc-card ag-relay-card" style="margin-bottom:16px;">
+            <div class="qc-head">
+              <span class="t"><i class="ph ph-chat-circle-dots" style="color:#38bdf8;"></i><span>换号断点接力 · 快捷提示词</span></span>
+              <span class="sub">5h 打光切号后，无需重新解释需求，一键复制接力指令直接粘贴给模型</span>
             </div>
-
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
+            <div style="padding:14px 16px;display:grid;grid-template-columns:1fr 1fr;gap:14px;">
               <!-- 玩法 1 卡片 -->
-              <div style="background:rgba(255,255,255,0.02);border:1px solid var(--border-color, rgba(255,255,255,0.06));border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;justify-content:space-between;">
+              <div style="background:var(--s2);border:1px solid var(--hair);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;justify-content:space-between;box-shadow:0 2px 6px rgba(0,0,0,0.15);">
                 <div>
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                     <span style="font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;">
@@ -773,17 +849,17 @@
                     </span>
                     <span class="hud-badge online" style="font-size:11px;padding:2px 7px;">同 Thread 续聊</span>
                   </div>
-                  <div style="font-size:12px;opacity:0.65;margin-bottom:8px;">直接在原未完成会话中发送，带着历史上下文继续吐字。</div>
-                  <div id="agPromptText1" style="background:rgba(0,0,0,0.28);border:1px solid rgba(255,255,255,0.08);border-radius:6px;padding:10px 12px;font-size:12px;line-height:1.6;color:var(--text, #e2e8f0);user-select:all;word-break:break-all;cursor:pointer;" title="点击直接选中文本">刚才 5h 额度耗尽中断了，现在已切换新 Google 凭据，请检查当前代码状态（git status/diff），接着刚才没完成的部分继续。</div>
+                  <div style="font-size:12px;color:var(--tx3);margin-bottom:8px;">直接在原未完成会话中发送，带着本地已有历史上下文继续接力吐字。</div>
+                  <div id="agPromptText1" style="background:var(--s1);border:1px solid var(--hair);border-radius:6px;padding:10px 12px;font-size:12px;line-height:1.6;color:var(--tx);user-select:all;word-break:break-all;cursor:pointer;" title="点击直接选中文本">刚才 5h 额度耗尽中断了，现在已切换新 Google 凭据，请检查当前代码状态（git status/diff），接着刚才没完成的部分继续。</div>
                 </div>
                 <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;">
-                  <span style="font-size:11px;opacity:0.5;">可全选或点击按钮</span>
-                  <button class="btn-hud-primary sm" id="btnCopyAgPrompt1" type="button" style="font-size:12px;padding:5px 12px;"><i class="ph ph-copy"></i><span>一键复制指令</span></button>
+                  <span style="font-size:11px;color:var(--tx3);">点击或全选文本</span>
+                  <button class="btn-hud-primary sm" id="btnCopyAgPrompt1" type="button" style="font-size:12px;padding:4px 12px;"><i class="ph ph-copy"></i><span>一键复制指令</span></button>
                 </div>
               </div>
 
               <!-- 玩法 2 卡片 -->
-              <div style="background:rgba(255,255,255,0.02);border:1px solid var(--border-color, rgba(255,255,255,0.06));border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;justify-content:space-between;">
+              <div style="background:var(--s2);border:1px solid var(--hair);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;justify-content:space-between;box-shadow:0 2px 6px rgba(0,0,0,0.15);">
                 <div>
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                     <span style="font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;">
@@ -791,40 +867,48 @@
                     </span>
                     <span class="hud-badge" style="background:rgba(16,185,129,0.15);color:#10b981;border:1px solid rgba(16,185,129,0.3);font-size:11px;padding:2px 7px;">推荐 · 省 Token</span>
                   </div>
-                  <div style="font-size:12px;opacity:0.65;margin-bottom:8px;">新开 Thread 让模型自主查 git 进度，理清断点，避免长上下文消耗。</div>
-                  <div id="agPromptText2" style="background:rgba(0,0,0,0.28);border:1px solid rgba(255,255,255,0.08);border-radius:6px;padding:10px 12px;font-size:12px;line-height:1.6;color:var(--text, #e2e8f0);user-select:all;word-break:break-all;cursor:pointer;" title="点击直接选中文本">接力上一个任务：上个会话因 Antigravity 5h 额度耗尽中断。请先运行 git status 和 git diff 检查最新的未提交修改与工作区变更，理清当前代码实现进度后，接着把没完成的任务继续做完。</div>
+                  <div style="font-size:12px;color:var(--tx3);margin-bottom:8px;">新开 Thread 让模型自主运行 git status/diff 查进度理清断点，避免长上下文浪费新号额度。</div>
+                  <div id="agPromptText2" style="background:var(--s1);border:1px solid var(--hair);border-radius:6px;padding:10px 12px;font-size:12px;line-height:1.6;color:var(--tx);user-select:all;word-break:break-all;cursor:pointer;" title="点击直接选中文本">接力上一个任务：上个会话因 Antigravity 5h 额度耗尽中断。请先运行 git status 和 git diff 检查最新的未提交修改与工作区变更，理清当前代码实现进度后，接着把没完成的任务继续做完。</div>
                 </div>
                 <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;">
-                  <span style="font-size:11px;opacity:0.5;">可全选或点击按钮</span>
-                  <button class="btn-hud-primary sm" id="btnCopyAgPrompt2" type="button" style="font-size:12px;padding:5px 12px;"><i class="ph ph-copy"></i><span>一键复制指令</span></button>
+                  <span style="font-size:11px;color:var(--tx3);">点击或全选文本</span>
+                  <button class="btn-hud-primary sm" id="btnCopyAgPrompt2" type="button" style="font-size:12px;padding:4px 12px;"><i class="ph ph-copy"></i><span>一键复制指令</span></button>
                 </div>
               </div>
             </div>
           </div>
+        </section>
 
-          <!-- 已登记账号库列表 -->
-          <div class="hud-card" style="padding:18px;border-radius:12px;background:var(--bg-card, rgba(255,255,255,0.03));border:1px solid var(--border-color, rgba(255,255,255,0.08));">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-              <h3 style="margin:0 0 0 0;font-size:15px;font-weight:600;"><i class="ph ph-database" style="margin-right:6px;"></i>已登记账号矩阵</h3>
-              <span style="font-size:12px;opacity:0.6;" id="agMatrixCount">共 0 个预设</span>
-            </div>
-            <div style="overflow-x:auto;">
-              <table style="width:100%;border-collapse:collapse;font-size:13px;text-align:left;">
-                <thead>
-                  <tr style="border-bottom:1px solid var(--border-color, rgba(255,255,255,0.08));opacity:0.7;">
-                    <th style="padding:8px 10px;width:130px;">排序</th>
-                    <th style="padding:8px 10px;">状态</th>
-                    <th style="padding:8px 10px;">预设名称</th>
-                    <th style="padding:8px 10px;">绑定邮箱</th>
-                    <th style="padding:8px 10px;">Token 时效</th>
-                    <th style="padding:8px 10px;">备注</th>
-                    <th style="padding:8px 10px;text-align:right;">操作</th>
-                  </tr>
-                </thead>
-                <tbody id="agProfilesBody">
-                  <tr><td colspan="7" style="padding:16px;text-align:center;opacity:0.6;">正在加载账号矩阵…</td></tr>
-                </tbody>
-              </table>
+        <!-- ============ Agent 实时监控 (Codex · AGY · Sonnet) ============ -->
+        <section class="page" id="pgAgentMonitor">
+          <div class="am-shell">
+            <aside class="am-sidebar">
+              <div class="am-side-head">
+                <div class="am-brand">
+                  <div class="am-brand-title"><i class="ph ph-activity"></i><span>Agent 实时监控</span></div>
+                  <span class="am-brand-sub">Codex · AGY · Sonnet</span>
+                </div>
+                <div class="am-search-wrap">
+                  <i class="ph ph-magnifying-glass"></i>
+                  <input id="amSearch" class="am-search" type="search" placeholder="搜索项目 / 任务 / 模型…">
+                </div>
+                <div id="amWorkerFilters" class="am-filters"></div>
+              </div>
+              <div id="amSideList" class="am-side-list"></div>
+            </aside>
+            <div class="am-main">
+              <div class="am-main-head">
+                <div id="amThreadMeta" class="am-thread-meta"></div>
+                <div class="am-head-ctrls">
+                  <div id="amAcctChips" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;"></div>
+                  <span id="amLivePill" class="am-chip" title="每 1.2s 纯本地只读指纹同步"><span class="am-chip-dot"></span><span id="amLiveText">实时同步</span></span>
+                  <button type="button" id="amFollowBtn" class="am-follow-btn on"><i class="ph ph-arrow-line-down"></i><span>自动跟随</span></button>
+                  <button type="button" id="amRefreshBtn" class="btn-ghost sm" title="立即刷新"><i class="ph ph-arrows-clockwise"></i></button>
+                </div>
+              </div>
+              <div id="amFeedScroll" class="am-feed-scroll">
+                <div id="amFeed" class="am-feed"></div>
+              </div>
             </div>
           </div>
         </section>
@@ -1920,6 +2004,9 @@
 
   <script src="sample_data.js"></script>
   <script src="games.js"></script>
+  <script src="codex_zone.js"></script>
+  <script src="cleaner_zone.js"></script>
+  <script src="agent_monitor.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
