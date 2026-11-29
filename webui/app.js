@@ -7218,7 +7218,18 @@
       const started = resp.ok ? await resp.json() : null;
       if (!started || !started.ok) throw new Error((started && started.error) || `刷新请求失败（HTTP ${resp.status}）`);
       if (!started.started) {
-        if (!silent) alert('已有榜单刷新任务在运行，等它结束后再点。');
+        // 已有任务在跑：不再让用户干等重试，直接等那轮收尾后按本次意图刷新视图。
+        // 那轮可能是别的页面/进页自动触发的，但全量刷新更新的是同一批缓存，
+        // 收尾后重载即可看到新数据；仅当等待超时才提示。
+        if (!silent) {
+          btn.innerHTML = '<i class="ph ph-spinner ph-spin"></i> 等待进行中的刷新…';
+        }
+        const done = await pollRankingsRefresh(before && before.finished_at, source);
+        if (done.timeout) {
+          if (!silent) alert('已有刷新任务长时间未结束，稍后再试。');
+          return;
+        }
+        if (onDone) await onDone(done);
         return;
       }
       const done = await pollRankingsRefresh(before && before.finished_at, source);
@@ -7499,11 +7510,12 @@
       await loadAiCompare();
     });
     if (refreshBtn) refreshBtn.addEventListener('click', async () => {
-      const source = state.compareSource;
+      // 对比页与天梯页共用同一次全量刷新：全量会同时更新三库对比目录缓存
+      // （ai_models_cache.json），只刷当前库反而让其他库停在旧数据。
       if (sourceSelect) sourceSelect.disabled = true;
       if (boardSelect) boardSelect.disabled = true;
       try {
-        await startRankingsRefresh(source, refreshBtn, reloadCompareAfterRefresh);
+        await startRankingsRefresh(null, refreshBtn, reloadCompareAfterRefresh);
       } finally {
         if (sourceSelect) sourceSelect.disabled = false;
         if (boardSelect) boardSelect.disabled = state.compareSource !== 'arena';
@@ -11757,7 +11769,9 @@
     } else if (hash === '#/compare') {
       initComparePage();
       loadAiCompare();
-      aiAutoRefresh('compare', () => startRankingsRefresh(state.compareSource, document.getElementById('btnCompareRefresh'), reloadCompareAfterRefresh, { silent: true }));
+      // 与天梯页共用 'rankings' 节流 key：两页触发的都是同一次全量刷新，
+      // 各自记账会导致从天梯切到对比时 10 分钟内又轰一轮外网抓取。
+      aiAutoRefresh('rankings', () => startRankingsRefresh(null, document.getElementById('btnCompareRefresh'), reloadCompareAfterRefresh, { silent: true }));
     } else if (hash === '#/agent/codex') {
       if (window.initCodexPage) window.initCodexPage();
     } else if (hash === '#/agent/antigravity') {
