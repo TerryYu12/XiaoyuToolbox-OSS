@@ -14,6 +14,7 @@
 
   const MODEL_SOURCE_OPTIONS = [
     { id: 'claude', label: 'Claude 本机直读' },
+    { id: 'cc_haha', label: 'cc-haha' },
     { id: 'dsh', label: 'DSH' },
     { id: 'hermes', label: 'Hermes' },
     { id: 'codex', label: 'Codex' },
@@ -26,15 +27,18 @@
     { id: 'antigravity', label: 'Antigravity' }
   ];
   const MODEL_SOURCE_IDS = MODEL_SOURCE_OPTIONS.map(source => source.id);
-  const MODEL_SOURCE_STORAGE_KEY = 'dashboard_model_sources_v4';
+  const MODEL_SOURCE_STORAGE_KEY = 'dashboard_model_sources_v5';
   // 每代新增的来源：从旧存档迁移时并进选择集，否则老用户升级后总 Token /
-  // 环形图会一直漏掉新来源（v1 时代没有 claude，v2 时代没有 dsh，v3 时代没有 antigravity）。
+  // 环形图会一直漏掉新来源（v1 时代没有 claude，v2 时代没有 dsh，v3 时代没有
+  // antigravity，v4 时代没有 cc_haha——cc-haha 从 Claude 拆分而来，必须并进）。
   const MODEL_SOURCE_ADDED = {
     v1: ['claude', 'dsh', 'antigravity'],
     v2: ['dsh', 'antigravity'],
-    v3: ['antigravity']
+    v3: ['antigravity'],
+    v4: ['cc_haha']
   };
   const MODEL_SOURCE_LEGACY_KEYS = [
+    { key: 'dashboard_model_sources_v4', gen: 'v4' },
     { key: 'dashboard_model_sources_v3', gen: 'v3' },
     { key: 'dashboard_model_sources_v2', gen: 'v2' },
     { key: 'dashboard_model_sources_v1', gen: 'v1' }
@@ -637,7 +641,7 @@
       'rate-vt': [12, 6]
     },
     hidden: ['img-3', 'img-4', 'img-2', 'img-1', 'ripple'],
-    agentsOrder: ['codex', 'hermes:default', 'claude-desktop', 'antigravity', 'zcode', 'dsh'],
+    agentsOrder: ['codex', 'hermes:default', 'claude-desktop', 'cc_haha', 'antigravity', 'zcode', 'dsh'],
     agentsHidden: []
   };
   const ZP_LAYOUT_KEY = 'zpDashLayoutV1';
@@ -1719,6 +1723,7 @@
   function zpToolSourceId(t) {
     const app = t.app_type || '', name = t.name || '';
     if (app === 'claude' || app === 'claude-desktop') return 'claude';
+    if (app === 'cc_haha') return 'cc_haha';
     if (app === 'codex') return 'codex';
     if (app === 'zcode') return 'zcode';
     if (app === 'pi' || name.includes('Pi') || name.includes('OMP')) return 'pi';
@@ -1739,6 +1744,7 @@
   function zpAppShort(app) {
     if ((app || '').startsWith('hermes:')) return 'H·' + app.slice(7);
     if (app === 'antigravity') return 'antigravity';
+    if (app === 'cc_haha') return 'cc-haha';
     if (app === 'codex') return 'Codex';
     if (app === 'dsh') return 'DSH';
     if (app === 'pi') return 'Pi/OMP';
@@ -1748,6 +1754,7 @@
   function zpToolStyle(t) {
     const app = t.app_type || '', name = t.name || '';
     if (app === 'claude') return { c: '#c96a4a', tag: 'CC' };
+    if (app === 'cc_haha') return { c: '#c2554f', tag: 'CH' };
     if (app === 'claude-desktop') return { c: '#a9825f', tag: 'CD' };
     if (app === 'codex') return { c: '#10a37f', tag: 'CX' };
     if (app === 'gemini') return { c: '#4285f4', tag: 'GM' };

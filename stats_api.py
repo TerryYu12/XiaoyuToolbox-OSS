@@ -603,6 +603,7 @@ def ccs_models(since_ts=None, limit=20):
 # 归一化数据，避免顶部总量、图表分母和各来源小计走出三套算法。
 MODEL_SOURCE_DEFINITIONS = (
     ("claude", "Claude 本机直读", "本机 ~/.claude/projects 逐条记账：CLI + 桌面端，已去重"),
+    ("cc_haha", "cc-haha", "cc-haha 桌面启动器会话（~/.claude/projects 中 version=999.0.0-local）"),
     ("dsh", "DSH", "DeepSeek Harness 本机会话记账（~/.dsh/sessions）"),
     ("hermes", "Hermes", "本机 Hermes 各 Profile 会话库"),
     ("codex", "Codex", "本机 Codex rollout 用量"),
@@ -1075,25 +1076,28 @@ def _opencode_db_candidates():
     return list(dict.fromkeys(candidates))
 
 
+
+
 def opencode_model_source(since_ts=None):
-    path = next((p for p in _opencode_db_candidates() if os.path.isfile(p)), None)
-    if not path:
-        return _missing_source("opencode", "未发现 OpenCode 本机数据库")
     models = {}
-    rows = _sqlite_data_rows(path)
-    for raw_time, role, name, raw_tokens, raw_usage, message_time, timestamp, provider in rows:
-        if role != "assistant":
-            continue
-        tokens = _json_object(raw_tokens) or _json_object(raw_usage)
-        if not tokens:
-            continue
-        ts = _record_timestamp(message_time, raw_time, timestamp)
-        if not _in_window(ts, since_ts):
-            continue
-        values = _usage_fields(tokens)
-        values.pop("total_tokens", None)  # OpenCode stats 按官方分项求和
-        display_name = f"{provider}/{name}" if provider and name else (name or "(unknown)")
-        _add_model_usage(models, display_name, requests=1, **values)
+    path = next((p for p in _opencode_db_candidates() if os.path.isfile(p)), None)
+    if path:
+        rows = _sqlite_data_rows(path)
+        for raw_time, role, name, raw_tokens, raw_usage, message_time, timestamp, provider in rows:
+            if role != "assistant":
+                continue
+            tokens = _json_object(raw_tokens) or _json_object(raw_usage)
+            if not tokens:
+                continue
+            ts = _record_timestamp(message_time, raw_time, timestamp)
+            if not _in_window(ts, since_ts):
+                continue
+            values = _usage_fields(tokens)
+            values.pop("total_tokens", None)  # OpenCode stats 按官方分项求和
+            display_name = f"{provider}/{name}" if provider and name else (name or "(unknown)")
+            _add_model_usage(models, display_name, requests=1, **values)
+    if not path and not models:
+        return _missing_source("opencode", "未发现 OpenCode 本机数据库")
     return _source_result("opencode", models,
                           note="assistant message 总量按 input + output + reasoning + cache read/write 汇总；有限时间窗按消息时间过滤。")
 
@@ -1231,6 +1235,7 @@ def model_sources_overview(since=None):
     """
     collectors = (
         ("claude", lambda: claude_model_source(since)),
+        ("cc_haha", lambda: cc_haha_model_source(since)),
         ("dsh", lambda: dsh_model_source(since)),
         ("hermes", lambda: hermes_models_full(since)),
         ("codex", lambda: codex_model_source(since)),
@@ -1686,7 +1691,8 @@ def ccs_by_tool(since_ts=None):
         n_cl = _nat_agg([r for r in nat_all
                          if r["entrypoint"] != "claude-desktop"])
         n_desk = _nat_agg([r for r in nat_all
-                           if r["entrypoint"] == "claude-desktop"])
+                           if r["entrypoint"] == "claude-desktop"
+                           and not r.get("cc_haha")])
 
         # claude（CLI）：纯 native
         if n_cl["requests"]:
@@ -3071,7 +3077,9 @@ def claude_native_tools(since_ts=None):
         }
 
     n_cl = _nat_agg([r for r in nat_all if r["entrypoint"] != "claude-desktop"])
-    n_desk = _nat_agg([r for r in nat_all if r["entrypoint"] == "claude-desktop"])
+    n_desk = _nat_agg([r for r in nat_all if r["entrypoint"] == "claude-desktop"
+                       and not r.get("cc_haha")])
+    n_haha = _nat_agg([r for r in nat_all if r.get("cc_haha")])
     if n_cl["requests"]:
         out.append({
             "name": CCS_TOOL_LABELS.get("claude", "Claude Code (CC)"),
@@ -3099,6 +3107,20 @@ def claude_native_tools(since_ts=None):
             "models_count": n_desk["models_count"],
             "cost_usd": None,
             "sessions": n_desk["sessions"],
+        })
+    if n_haha["requests"]:
+        out.append({
+            "name": "cc-haha",
+            "app_type": "cc_haha", "group": "Claude", "available": True,
+            "source": "cc_haha:native",
+            "requests": n_haha["requests"], "requests_proxy": 0, "requests_session": 0,
+            "input": n_haha["input"], "output": n_haha["output"],
+            "cache_read": n_haha["cache_read"], "cache_creation": n_haha["cache_creation"],
+            "total_tokens": n_haha["total_tokens"],
+            "cache_hit_rate": n_haha["cache_hit_rate"],
+            "models_count": n_haha["models_count"],
+            "cost_usd": None,
+            "sessions": n_haha["sessions"],
         })
     out.sort(key=lambda t: -t["total_tokens"])
     return out
@@ -3264,6 +3286,10 @@ def _claude_native_parse(path):
                 "cache_creation": cc,
                 "session": d.get("sessionId") or "",
                 "entrypoint": str(d.get("entrypoint") or "sdk-cli"),
+                # cc-haha 桌面启动器的会话也写进 ~/.claude/projects，共用
+                # entrypoint=claude-desktop，靠其构建号（999.0.0-local，官方
+                # Desktop 均为 2.1.x）区分，拆成独立来源防归属混淆。
+                "cc_haha": d.get("version") == "999.0.0-local",
             })
     return per
 
@@ -3389,10 +3415,13 @@ def claude_model_source(since_ts=None):
     里剔除；桌面端走代理的聊天行不落 jsonl，仍算在 CCS 来源里。
     无 usage 的占位行（<synthetic> 等，token 全 0）不计请求，避免模型表出现
     0 份额的空行。
+    cc-haha（version=999.0.0-local）单独成来源，不在本来源重复计入。
     """
     models = {}
     for r in _claude_native_rows(since_ts):
         if since_ts and r["ts"] < since_ts:
+            continue
+        if r.get("cc_haha"):
             continue
         inp, outp = int(r["input"]), int(r["output"])
         cr, cc = int(r["cache_read"]), int(r["cache_creation"])
@@ -3404,7 +3433,33 @@ def claude_model_source(since_ts=None):
     return _source_result(
         "claude", models,
         note="本机 ~/.claude/projects 逐条记账，已按消息 id 去重；"
-             "entrypoint 区分 CLI 与桌面端，二者合并在本来源。")
+             "entrypoint 区分 CLI 与桌面端，二者合并在本来源；"
+             "cc-haha 会话另立来源。")
+
+
+def cc_haha_model_source(since_ts=None):
+    """cc-haha 桌面启动器来源（会话与 Claude 共用 ~/.claude/projects jsonl）。
+
+    与 claude 来源同源异归：仅取 version=999.0.0-local 的行。数据按消息 id
+    去重与窗口过滤与 claude 来源完全一致。
+    """
+    models = {}
+    for r in _claude_native_rows(since_ts):
+        if since_ts and r["ts"] < since_ts:
+            continue
+        if not r.get("cc_haha"):
+            continue
+        inp, outp = int(r["input"]), int(r["output"])
+        cr, cc = int(r["cache_read"]), int(r["cache_creation"])
+        if not (inp or outp or cr or cc):
+            continue
+        _add_model_usage(models, r["model"] or "(unknown)", requests=1,
+                         input=inp, output=outp, cache_read=cr,
+                         cache_creation=cc, cache_denominator=inp + cr + cc)
+    return _source_result(
+        "cc_haha", models,
+        note="cc-haha 桌面启动器会话（~/.claude/projects 中 version=999.0.0-local），"
+             "与 Claude 来源同源拆分，不含重复记账。")
 
 
 # ---------------------------------------------------------------- DSH（DeepSeek Harness）
@@ -4339,7 +4394,8 @@ def pulse():
             for nr in ce_rows[:cl_limit]:
                 reqs.append({
                     "ts": nr["ts"],
-                    "app": ("claude-desktop"
+                    "app": ("cc_haha" if nr.get("cc_haha")
+                            else "claude-desktop"
                             if nr["entrypoint"] == "claude-desktop" else "claude"),
                     "model": nr["model"],
                     "input": nr["input"], "output": nr["output"],
@@ -4501,7 +4557,8 @@ def pulse():
         try:
             for nr in _claude_native_rows(now - 14 * 86400):
                 d = time.strftime("%Y-%m-%d", time.localtime(nr["ts"]))
-                key = ("claude-desktop" if nr["entrypoint"] == "claude-desktop"
+                key = ("cc_haha" if nr.get("cc_haha")
+                       else "claude-desktop" if nr["entrypoint"] == "claude-desktop"
                        else "claude")
                 e = series.setdefault((d, key), {"tokens": 0, "requests": 0,
                     "cost": 0.0, "input": 0, "output": 0, "cache_read": 0,
@@ -4645,7 +4702,8 @@ def pulse():
             pass
         try:
             for nr in _claude_native_rows(now - 14 * 86400):
-                _bump_last("claude-desktop" if nr["entrypoint"] == "claude-desktop"
+                _bump_last("cc_haha" if nr.get("cc_haha")
+                           else "claude-desktop" if nr["entrypoint"] == "claude-desktop"
                            else "claude", nr["ts"])
         except Exception:
             pass
@@ -4740,7 +4798,8 @@ def pulse():
                 hb = int((nr["ts"] - day0) // 3600)
                 if hb < 0 or hb > 23:
                     continue
-                key = ("claude-desktop" if nr["entrypoint"] == "claude-desktop"
+                key = ("cc_haha" if nr.get("cc_haha")
+                       else "claude-desktop" if nr["entrypoint"] == "claude-desktop"
                        else "claude")
                 per = hours_app.setdefault(key, [dict(zero) for _ in range(24)])
                 _hours_bump(per[hb], nr["input"], nr["output"],
