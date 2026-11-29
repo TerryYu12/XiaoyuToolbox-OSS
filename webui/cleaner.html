@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>磁盘清理工具</title>
+<style>
+  :root {
+    --bg: #14161a; --panel: #1d2026; --panel2: #23272f; --border: #2e333d;
+    --text: #e6e8ec; --muted: #8b93a3; --accent: #4da3ff;
+    --safe: #3ddc84; --review: #ffb84d; --caution: #ff5d5d;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text);
+         font: 14px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 20px 16px 130px; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+
+  /* ---- 盘符选择区 ---- */
+  .drivebar { display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; }
+  .drive {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 14px; cursor: pointer; min-width: 200px; flex: 1;
+    transition: .15s; user-select: none; position: relative;
+  }
+  .drive:hover { border-color: var(--accent); }
+  .drive.on { border-color: var(--accent); background: #1a2733; }
+  .drive.on::after { content: "✓"; position: absolute; top: 8px; right: 12px;
+    color: var(--accent); font-weight: 700; }
+  .drive .dname { font-weight: 700; font-size: 15px; }
+  .drive .dmeta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .bar { height: 6px; background: var(--panel2); border-radius: 3px; margin-top: 6px; overflow: hidden; }
+  .bar > div { height: 100%; border-radius: 3px; }
+  .bar .g { background: var(--safe); } .bar .y { background: var(--review); } .bar .r { background: var(--caution); }
+  .drive .dadv { font-size: 11px; margin-top: 4px; color: var(--muted); }
+
+  .scanbar { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; align-items: center; }
+  .scanbar input { flex: 1; min-width: 200px; background: var(--panel);
+    border: 1px solid var(--border); color: var(--text); padding: 9px 12px;
+    border-radius: 8px; font-size: 14px; }
+  button { background: var(--panel2); border: 1px solid var(--border);
+    color: var(--text); padding: 9px 16px; border-radius: 8px; cursor: pointer;
+    font-size: 14px; transition: .15s; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #08111f; font-weight: 600; }
+  button.danger { background: #3a1f22; border-color: #6e2b30; color: #ff8f8f; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+
+  .status { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 16px; margin-bottom: 16px;
+    display: none; align-items: center; gap: 10px; }
+  .status.show { display: flex; }
+  .permhint { display: none; background: #2b2413; border: 1px solid #5c4a1a;
+    color: var(--review); border-radius: 8px; padding: 9px 14px;
+    margin-bottom: 16px; font-size: 13px; }
+  .permhint.show { display: block; }
+  .spinner { width: 16px; height: 16px; border: 2px solid var(--border);
+    border-top-color: var(--accent); border-radius: 50%;
+    animation: spin .8s linear infinite; flex-shrink: 0; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px; margin-bottom: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 14px; }
+  .card .num { font-size: 20px; font-weight: 700; }
+  .card .lbl { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .card.sel .num { color: var(--safe); }
+
+  /* ---- 各盘概览 ---- */
+  .drivesumm { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; display: none; }
+  .drivesumm.show { display: block; }
+  .drivesumm h3 { font-size: 14px; margin-bottom: 8px; color: var(--muted); }
+  .drivesumm .row { display: flex; gap: 12px; padding: 5px 0; font-size: 13px;
+    border-bottom: 1px solid var(--border); align-items: baseline; flex-wrap: wrap; }
+  .drivesumm .row:last-child { border-bottom: none; }
+  .drivesumm .dv { font-weight: 700; width: 34px; flex-shrink: 0; }
+  .drivesumm .dt { color: var(--muted); flex: 1; min-width: 200px; }
+  .drivesumm .dc { color: var(--safe); font-weight: 600; }
+
+  .filters { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
+  .chip { background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+    padding: 5px 12px; border-radius: 20px; cursor: pointer; font-size: 13px; }
+  .chip.on { color: var(--text); border-color: var(--accent); background: #1a2733; }
+  .spacer { flex: 1; }
+
+  table { width: 100%; border-collapse: collapse; background: var(--panel);
+    border-radius: 10px; overflow: hidden; }
+  th { text-align: left; padding: 10px 12px; background: var(--panel2);
+    color: var(--muted); font-size: 12px; font-weight: 600;
+    border-bottom: 1px solid var(--border); position: sticky; top: 0; }
+  td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:hover td { background: #20242c; }
+  tr.row-safe td:first-child { box-shadow: inset 3px 0 0 var(--safe); }
+  tr.row-review td:first-child { box-shadow: inset 3px 0 0 var(--review); }
+  tr.row-caution td:first-child { box-shadow: inset 3px 0 0 var(--caution); }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px;
+    font-size: 11px; font-weight: 600; white-space: nowrap; }
+  .badge.safe { background: #16301f; color: var(--safe); }
+  .badge.review { background: #33270f; color: var(--review); }
+  .badge.caution { background: #331616; color: var(--caution); }
+  .drvtag { display: inline-block; background: #1a2733; color: var(--accent);
+    border-radius: 4px; padding: 0 6px; font-size: 11px; font-weight: 700; margin-right: 6px; }
+  .size { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; text-align: right; }
+  .path { color: var(--muted); font-size: 12px; word-break: break-all;
+    font-family: Consolas, monospace; }
+  .title { font-weight: 600; }
+  .desc { color: var(--muted); font-size: 12px; }
+  input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--safe); cursor: pointer; }
+
+  .actionbar { position: fixed; bottom: 0; left: 0; right: 0;
+    background: rgba(20,22,26,.95); backdrop-filter: blur(8px);
+    border-top: 1px solid var(--border); padding: 12px 16px; z-index: 10; }
+  .actionbar .inner { max-width: 1100px; margin: 0 auto;
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .selinfo { font-size: 14px; }
+  .selinfo b { color: var(--safe); font-size: 16px; }
+
+  .report { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px; margin-top: 16px; display: none; }
+  .report.show { display: block; }
+  .report h3 { margin-bottom: 8px; font-size: 15px; }
+  .report pre { background: #101216; border-radius: 8px; padding: 10px;
+    font-size: 12px; overflow-x: auto; color: var(--muted);
+    max-height: 300px; overflow-y: auto; }
+  .empty { text-align: center; color: var(--muted); padding: 60px 20px; }
+  .topdirs { margin-top: 16px; }
+  .topdirs summary { cursor: pointer; color: var(--muted); padding: 8px 0; }
+  .topdirs .item { display: flex; justify-content: space-between; padding: 4px 12px;
+    font-size: 13px; border-bottom: 1px solid var(--border); }
+  .topdirs .item .p { color: var(--muted); font-family: Consolas, monospace;
+    font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 70%; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🧹 磁盘清理工具 <span style="font-size:12px;color:var(--muted)">v0.3 确认版</span></h1>
+  <div class="sub">扫描 → 你逐项勾选确认 → 才清理（只进回收站，可反悔）。<b>清单默认全不勾，看完再选。</b></div>
+
+  <div class="drivebar" id="drivebar"></div>
+
+  <div class="scanbar">
+    <input id="extraRoot" placeholder="其他目录（可选），如 D:\Downloads">
+    <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);cursor:pointer;user-select:none">
+      <input type="checkbox" id="chkDeep"> 全盘深扫
+    </label>
+    <button class="primary" id="btnScan" onclick="startScan()">⚡ 靶向快扫</button>
+    <button class="danger" id="btnEmptyRb" onclick="emptyRecycleBin()">🗑 清空回收站</button>
+  </div>
+
+  <div class="status" id="status"><div class="spinner"></div><span id="statusText"></span></div>
+
+  <div class="permhint" id="permhint"></div>
+
+  <div class="cards" id="cards" style="display:none">
+    <div class="card"><div class="num" id="cTotal">-</div><div class="lbl">磁盘占用</div></div>
+    <div class="card"><div class="num" id="cCand">-</div><div class="lbl">可清理候选</div></div>
+    <div class="card sel"><div class="num" id="cSel">-</div><div class="lbl">已选中释放</div></div>
+    <div class="card"><div class="num" id="cFiles">-</div><div class="lbl">扫描文件数</div></div>
+  </div>
+
+  <div class="drivesumm" id="drivesumm"><h3>各盘概览</h3><div id="drivesummBody"></div></div>
+
+  <div id="main" style="display:none">
+    <div class="filters" id="filters"></div>
+    <table>
+      <thead><tr>
+        <th style="width:36px"><input type="checkbox" id="chkAll" onclick="toggleAll(this)"></th>
+        <th style="width:90px">风险</th>
+        <th style="width:110px;text-align:right">大小</th>
+        <th>项目</th>
+      </tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+
+    <details class="topdirs" id="topdirsBox" style="display:none">
+      <summary>📊 大目录参考（前30，&gt;100MB）</summary>
+      <div id="topdirs"></div>
+    </details>
+  </div>
+
+  <div class="empty" id="empty">选择要扫描的磁盘，点击「扫描选中盘」</div>
+
+  <div class="report" id="report">
+    <h3 id="reportTitle">清理报告</h3>
+    <pre id="reportBody"></pre>
+  </div>
+</div>
+
+<div class="actionbar" id="actionbar" style="display:none">
+  <div class="inner">
+    <span class="selinfo">已选 <b id="selCount">0</b> 项 / <b id="selSize">0B</b></span>
+    <span class="spacer"></span>
+    <button onclick="quickSelect('safe')">✅ 勾选全部安全项</button>
+    <button onclick="quickSelect('review')">⚠️ 加选建议项</button>
+    <button onclick="clearSel()">清空</button>
+    <button class="primary" onclick="doClean(true)">👁 预览</button>
+    <button class="danger" onclick="doClean(false)">🗑 执行清理(回收站)</button>
+  </div>
+</div>
+
+<script>
+let CANDS = [], CAND_BY_UID = {}, FILTER = {risk: 'all', cat: 'all', drive: 'all'}, DRIVES = [], SEL_DRIVES = new Set();
+const $ = id => document.getElementById(id);
+const h = n => { const u=['B','KB','MB','GB','TB']; let i=0;
+  while(n>=1024&&i<u.length-1){n/=1024;i++;} return n.toFixed(1)+u[i]; };
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  return r.json();
+}
+
+// ---- 盘符选择 ----
+async function loadDrives() {
+  const j = await api('/api/drives');
+  DRIVES = j.drives || [];
+  const bar = $('drivebar');
+  bar.innerHTML = DRIVES.map((d, i) => {
+    const pct = d.used_pct || 0;
+    const cls = pct >= 85 ? 'r' : pct >= 70 ? 'y' : 'g';
+    const adv = d.type !== 3 ? '' :
+      pct >= 85 ? '🔴 很满，建议清' : pct >= 70 ? '🟡 偏满，可清' : '🟢 充足';
+    const isSys = d.drive[0].toUpperCase() === (j.sysdrive || 'C:')[0].toUpperCase();
+    return `<div class="drive" id="drv${i}" onclick="toggleDrive(${i})">
+      <div class="dname">${d.drive} ${isSys ? '<span style="font-size:11px;color:var(--muted)">(系统盘)</span>' : ''}</div>
+      <div class="dmeta">${d.type_name} · ${d.label || '(无卷标)'} · ${h(d.total)} · 剩 ${h(d.free)}</div>
+      <div class="bar"><div class="${cls}" style="width:${pct}%"></div></div>
+      <div class="dadv">${pct}% 已用 ${adv}</div>
+    </div>`;
+  }).join('');
+  // 默认勾选已用超 70% 的本地盘
+  DRIVES.forEach((d, i) => {
+    if (d.type === 3 && d.used_pct >= 70) toggleDrive(i, true);
+  });
+}
+
+function toggleDrive(i, force) {
+  const d = DRIVES[i];
+  const el = $('drv' + i);
+  const on = force !== undefined ? force : !SEL_DRIVES.has(d.drive);
+  if (on) { SEL_DRIVES.add(d.drive); el.classList.add('on'); }
+  else { SEL_DRIVES.delete(d.drive); el.classList.remove('on'); }
+}
+
+function startScan() {
+  const roots = [...SEL_DRIVES];
+  const extra = $('extraRoot').value.trim();
+  const deep = $('chkDeep') ? $('chkDeep').checked : false;
+  if (extra) roots.push(extra);
+  if (!roots.length) { alert('请先勾选要扫描的磁盘'); return; }
+  $('btnScan').disabled = true;
+  $('empty').style.display = 'none';
+  $('main').style.display = 'none';
+  $('cards').style.display = 'none';
+  $('drivesumm').classList.remove('show');
+  $('report').classList.remove('show');
+  $('status').classList.add('show');
+  api('/api/scan', {method:'POST', headers:{'Content-Type':'application/json'},
+                    body: JSON.stringify({roots, deep})}).then(j => {
+    if (j.error) { $('statusText').textContent = '错误: ' + j.error;
+                   $('status').classList.remove('show');
+                   $('btnScan').disabled = false; return; }
+    pollStatus();
+  });
+}
+
+async function emptyRecycleBin() {
+  if (!confirm('确定要彻底清空 Windows 回收站吗？\n（清空后回收站中的文件不可再恢复）')) return;
+  $('btnEmptyRb').disabled = true;
+  try {
+    const j = await api('/api/empty_recycle_bin', {method:'POST', headers:{'Content-Type':'application/json'}, body: '{}'});
+    if (j && j.ok) {
+      alert('回收站已静默清空！');
+      loadDrives();
+    } else {
+      alert('清空回收站未完全成功');
+    }
+  } catch (e) {
+    alert('请求失败: ' + e);
+  } finally {
+    $('btnEmptyRb').disabled = false;
+  }
+}
+
+let pollTimer = null;
+function pollStatus() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    const s = await api('/api/status');
+    if (s.error) {
+      $('statusText').textContent = '扫描出错: ' + s.error.split('\n')[0];
+      $('status').classList.remove('show');
+      $('btnScan').disabled = false;
+      return;
+    }
+    if (s.scanning) {
+      $('statusText').textContent = s.scan_progress || '扫描中...';
+      pollStatus();
+    } else {
+      $('status').classList.remove('show');
+      $('btnScan').disabled = false;
+      await loadResult();
+    }
+  }, 700);
+}
+
+async function loadResult() {
+  const j = await api('/api/result');
+  if (j.error) { $('empty').textContent = j.error; $('empty').style.display='block'; return; }
+  CANDS = j.candidates;
+  // 每项一个稳定索引：checkbox 用 uid 而不是内联路径字符串传参——
+  // 路径里的反斜杠在内联 onclick 字符串里会被 JS 转义吃掉（\U→U、\1→八进制），
+  // 导致勾选永远匹配不到真实路径（"视觉勾了、计数 0"的 bug）。
+  CAND_BY_UID = {};
+  CANDS.forEach((c, i) => { c.uid = i; CAND_BY_UID[i] = c; });
+  $('cTotal').textContent = j.total_size_h;
+  $('cCand').textContent = j.summary.count + ' 项 / ' + j.summary.total_size_h;
+  $('cFiles').textContent = (j.nfiles||0).toLocaleString();
+  // 权限提示：非管理员时被滤掉的系统级垃圾
+  const perm = j.perm || {};
+  if (!perm.is_admin && perm.locked_count > 0) {
+    $('permhint').textContent = '🔑 以管理员身份运行可多清理 ' + perm.locked_count +
+      ' 项系统垃圾（' + perm.locked_size_h + '）：Windows 临时文件、更新缓存、错误报告等需要管理员权限。';
+    $('permhint').classList.add('show');
+  } else {
+    $('permhint').classList.remove('show');
+  }
+  $('cards').style.display = 'grid';
+  $('main').style.display = 'block';
+  $('empty').style.display = 'none';
+  // 各盘概览
+  if ((j.drives||[]).length > 0) {
+    $('drivesummBody').innerHTML = j.drives.map(m =>
+      `<div class="row"><span class="dv">${m.drive}</span>
+       <span class="dt">占用 ${m.total_h} · 扫描 ${m.elapsed}s · ${m.nfiles.toLocaleString()} 文件</span>
+       <span class="dc">可清理 ${m.cand_count} 项 ${m.cand_size_h}（默认未勾选）</span></div>`).join('');
+    $('drivesumm').classList.add('show');
+  }
+  buildFilters();
+  render();
+  if (j.top_dirs && j.top_dirs.length) {
+    $('topdirsBox').style.display = 'block';
+    $('topdirs').innerHTML = j.top_dirs.map(([s,p]) =>
+      `<div class="item"><span class="p" title="${p}">${p}</span><span>${s}</span></div>`).join('');
+  } else {
+    $('topdirsBox').style.display = 'none';
+  }
+  updateSel();
+}
+
+function candDrive(c) { return (c.path || '')[0].toUpperCase(); }
+
+function buildFilters() {
+  const summ = lastSumm();
+  const risks = [['all','全部'],['safe','✅ 安全'],['review','⚠️ 建议确认'],['caution','🛑 谨慎']];
+  let html = risks.map(([k,n]) =>
+    `<span class="chip ${FILTER.risk===k?'on':''}" onclick="setFilter('risk','${k}')">${n}</span>`).join('');
+  // 盘符过滤（多盘时显示）
+  const drvs = [...new Set(CANDS.map(candDrive))].sort();
+  if (drvs.length > 1) {
+    html += '<span style="color:var(--border)">|</span>';
+    html += `<span class="chip ${FILTER.drive==='all'?'on':''}" onclick="setFilter('drive','all')">全部盘</span>`;
+    html += drvs.map(d => {
+      const n = CANDS.filter(c=>candDrive(c)===d).length;
+      return `<span class="chip ${FILTER.drive===d?'on':''}" onclick="setFilter('drive','${d}')">${d}盘 (${n})</span>`;
+    }).join('');
+  }
+  html += '<span style="color:var(--border)">|</span>';
+  const cats = Object.keys(summ.by_category || {});
+  html += `<span class="chip ${FILTER.cat==='all'?'on':''}" onclick="setFilter('cat','all')">全部类别</span>`;
+  html += cats.map(c =>
+    `<span class="chip ${FILTER.cat===c?'on':''}" onclick="setFilter('cat','${c}')">${c} (${summ.by_category[c].count})</span>`).join('');
+  $('filters').innerHTML = html;
+}
+
+function setFilter(k, v) { FILTER[k] = v; buildFilters(); render(); }
+
+function lastSumm() {
+  const by_cat = {}, by_risk = {};
+  let total = 0;
+  CANDS.forEach(c => {
+    by_cat[c.category_name] = by_cat[c.category_name]||{count:0,size:0};
+    by_cat[c.category_name].count++; by_cat[c.category_name].size += c.size;
+    by_risk[c.risk_name] = by_risk[c.risk_name]||{count:0,size:0};
+    by_risk[c.risk_name].count++; by_risk[c.risk_name].size += c.size;
+    total += c.size;
+  });
+  Object.values(by_cat).forEach(v=>v.size_h=h(v.size));
+  Object.values(by_risk).forEach(v=>v.size_h=h(v.size));
+  return {count:CANDS.length, total_size_h:h(total), by_category:by_cat, by_risk:by_risk};
+}
+
+function passFilter(c) {
+  return (FILTER.risk==='all' || c.risk===FILTER.risk) &&
+         (FILTER.cat==='all' || c.category_name===FILTER.cat) &&
+         (FILTER.drive==='all' || candDrive(c)===FILTER.drive);
+}
+
+function render() {
+  const rows = CANDS.filter(passFilter);
+  $('tbody').innerHTML = rows.map(c => `
+    <tr class="row-${c.risk}">
+      <td><input type="checkbox" ${c.selected?'checked':''}
+           onchange="toggleOne(${c.uid}, this.checked)"></td>
+      <td><span class="badge ${c.risk}">${c.risk_name}</span></td>
+      <td class="size">${c.size_h}</td>
+      <td><div class="title"><span class="drvtag">${candDrive(c)}</span>${esc(c.title)}${c.is_group?` <span style="color:var(--accent)">×${c.group_count}</span>`:''} ${c.is_dir?'📁':'📄'}</div>
+          <div class="path">${esc(c.path)}</div>
+          ${c.description?`<div class="desc">${esc(c.description)}</div>`:''}</td>
+    </tr>`).join('');
+  updateSel();
+}
+
+function esc(s) { return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')
+  .replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+
+function toggleOne(uid, checked) {
+  const c = CAND_BY_UID[uid];
+  if (!c) return;
+  c.selected = checked;
+  api('/api/select', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({paths:[c.path], selected:checked})});
+  updateSel();
+}
+
+function toggleAll(el) {
+  const rows = CANDS.filter(passFilter);
+  rows.forEach(c => c.selected = el.checked);
+  api('/api/select', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({paths: rows.map(c=>c.path), selected: el.checked})});
+  render();
+}
+
+function quickSelect(risk) {
+  const rows = CANDS.filter(c => c.risk === risk);
+  rows.forEach(c => c.selected = true);
+  api('/api/select', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({paths: rows.map(c=>c.path), selected:true})});
+  render();
+}
+
+function clearSel() {
+  CANDS.forEach(c => c.selected = false);
+  api('/api/select', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({paths: CANDS.map(c=>c.path), selected:false})});
+  render();
+}
+
+function updateSel() {
+  const sel = CANDS.filter(c => c.selected);
+  const bytes = sel.reduce((a,c) => a + c.size, 0);
+  $('selCount').textContent = sel.length;
+  $('selSize').textContent = h(bytes);
+  $('cSel').textContent = h(bytes);
+  $('actionbar').style.display = CANDS.length ? 'block' : 'none';
+}
+
+async function doClean(dryRun) {
+  const sel = CANDS.filter(c => c.selected);
+  if (!sel.length) { alert('请先勾选要清理的项（默认全不勾，看完清单再选）'); return; }
+  const bytes = sel.reduce((a,c)=>a+c.size,0);
+  if (!dryRun) {
+    // 确认弹窗列出风险构成，让你知道自己确认的是什么
+    const byRisk = {};
+    sel.forEach(c => { byRisk[c.risk] = (byRisk[c.risk]||0) + 1; });
+    const riskTxt = ['safe','review','caution']
+      .filter(k => byRisk[k])
+      .map(k => `${({safe:'✅安全',review:'⚠️建议确认',caution:'🛑谨慎'})[k]} ${byRisk[k]} 项`)
+      .join('，');
+    if (!confirm(`确认清理 ${sel.length} 项（${h(bytes)}）？\n${riskTxt}\n\n将移入回收站，可恢复。`)) return;
+  }
+  $('btnScan').disabled = true;
+  // 显式传选中路径：以页面勾选状态为准，不依赖 /api/select 的后台同步
+  const j = await api('/api/clean', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({dry_run: dryRun, paths: sel.map(c=>c.path)})});
+  $('btnScan').disabled = false;
+  if (j.error) { alert(j.error); return; }
+  // 预览和执行都是后台任务（大组要几分钟）：轮询进度，完成后自动出报告
+  pollClean();
+}
+
+let cleanTimer = null;
+function pollClean() {
+  clearTimeout(cleanTimer);
+  cleanTimer = setTimeout(async () => {
+    let s;
+    try { s = await api('/api/status'); }
+    catch (e) { pollClean(); return; }
+    if (s.cleaning && s.cleaning.running) {
+      $('statusText').textContent =
+        `清理中 [${s.cleaning.done}/${s.cleaning.total}] ${s.cleaning.current || ''}`;
+      $('status').classList.add('show');
+      pollClean();
+    } else {
+      $('status').classList.remove('show');
+      const rep = await api('/api/report');
+      if (!rep) return;
+      if (rep.error) { alert('清理出错: ' + rep.error); return; }
+      showReport(rep, rep.dry_run);
+      // 从清单移除已清理的候选（组候选按代表路径整体移除）
+      const done = new Set(rep.cleaned_candidates || []);
+      if (done.size) {
+        CANDS = CANDS.filter(c => !done.has(c.path));
+        CAND_BY_UID = {};
+        CANDS.forEach((c, i) => { c.uid = i; CAND_BY_UID[i] = c; });
+        render();
+        loadDrives();
+      }
+    }
+  }, 800);
+}
+
+function showReport(j, dryRun) {
+  $('reportTitle').textContent = dryRun
+    ? `👁 预览：可释放 ${j.total_freed_h}（未实际删除）`
+    : `✅ 清理完成：逻辑释放 ${j.total_freed_h}${j.physical_freed_h ? ' | 物理增加 ' + j.physical_freed_h : ''}`;
+  const lines = j.results.slice(0, 200).map(r => {
+    const tag = {deleted:'删除', moved_to_trash:'回收站', skipped:'跳过', failed:'失败'}[r.action]||r.action;
+    const sz = r.size>=1073741824 ? (r.size/1073741824).toFixed(2)+'GB'
+             : r.size>=1048576 ? (r.size/1048576).toFixed(0)+'MB'
+             : (r.size/1024).toFixed(0)+'KB';
+    return `[${tag}] ${sz.padStart(9)}  ${r.path}${r.reason?'  ('+r.reason+')':''}`;
+  });
+  if (j.results.length > 200) lines.push(`... 共 ${j.results.length} 项`);
+  lines.push('');
+  lines.push(`逻辑释放(入回收站): ${j.total_freed_h} | 跳过: ${j.total_skipped} | 失败: ${j.total_failed}`);
+  if (!dryRun && j.disk_deltas && Object.keys(j.disk_deltas).length) {
+    for (const [drv, d] of Object.entries(j.disk_deltas)) {
+      lines.push(`💾 [${drv} 盘物理可用增加] ${d.delta_h || '0 B'} (可用空间: ${d.before_h || ''} -> ${d.after_h || ''})`);
+    }
+  }
+  if (!dryRun && j.recycle_bin_size_h) {
+    lines.push(`ℹ️ 回收站当前实际占用 ${j.recycle_bin_size_h}（若物理可用未增加，请点击右上角“清空回收站”彻底释放）。`);
+  }
+  if (j.log_file) lines.push(`日志: ${j.log_file}`);
+  $('reportBody').textContent = lines.join('\n');
+  $('report').classList.add('show');
+  $('report').scrollIntoView({behavior:'smooth'});
+}
+
+// 启动：加载盘符 + 恢复上次状态
+loadDrives();
+api('/api/status').then(s => {
+  if (s.has_result) loadResult();
+  else if (s.scanning) { $('status').classList.add('show');
+    $('empty').style.display='none'; pollStatus(); }
+});
+</script>
+</body>
+</html>

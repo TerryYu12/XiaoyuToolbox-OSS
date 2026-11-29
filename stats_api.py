@@ -1077,6 +1077,29 @@ def _opencode_db_candidates():
 
 
 
+# 2026-11-29 WAL 残页抢救：桌面端 2.4.2 server 的 browser-pane 会话未落库，
+# 用量只存在于 opencode.db-wal 空闲页中（checkpoint 后逻辑上不可见，随时被
+# 覆盖）。已按 msg_id 去重逐条导出固化到 exe 同目录 opencode_wal_salvage.json，
+# 本来源读取该缓存并入（用户数据文件，与 antigravity_agg.json 同生命周期）。
+_OPENCODE_SALVAGE_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__))
+    if not getattr(__import__("sys"), "frozen", False)
+    else __import__("os").path.dirname(__import__("sys").executable),
+    "opencode_wal_salvage.json")
+
+
+def _opencode_salvage_rows(since_ts=None):
+    path = _OPENCODE_SALVAGE_FILE
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return []
+    rows = data.get("rows") or []
+    return [r for r in rows if _in_window(r.get("ts"), since_ts)]
+
 
 def opencode_model_source(since_ts=None):
     models = {}
@@ -1096,10 +1119,21 @@ def opencode_model_source(since_ts=None):
             values.pop("total_tokens", None)  # OpenCode stats 按官方分项求和
             display_name = f"{provider}/{name}" if provider and name else (name or "(unknown)")
             _add_model_usage(models, display_name, requests=1, **values)
+    # WAL 残页抢救缓存（2026-11-29）：server 未落库的桌面端会话用量
+    for sr in _opencode_salvage_rows(since_ts):
+        inp = int(sr.get("input") or 0)
+        cr = int(sr.get("cache_read") or 0)
+        cw = int(sr.get("cache_write") or 0)
+        _add_model_usage(models, sr.get("model") or "(unknown)", requests=1,
+                         input=inp, output=int(sr.get("output") or 0),
+                         reasoning=int(sr.get("reasoning") or 0),
+                         cache_read=cr, cache_write=cw,
+                         cache_denominator=inp + cr + cw)
     if not path and not models:
         return _missing_source("opencode", "未发现 OpenCode 本机数据库")
     return _source_result("opencode", models,
-                          note="assistant message 总量按 input + output + reasoning + cache read/write 汇总；有限时间窗按消息时间过滤。")
+                          note="assistant message 总量按 input + output + reasoning + cache read/write 汇总；"
+                               "含 WAL 残页抢救的桌面端会话（2026-11-29 一次性固化）；有限时间窗按消息时间过滤。")
 
 
 def _mimocode_db_candidates():
