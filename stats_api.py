@@ -3992,6 +3992,12 @@ def _agent_recent_events(since_ts):
     events.extend(_pi_event_rows(horizon))
     opencode_db = next((p for p in _opencode_db_candidates() if os.path.isfile(p)), None)
     events.extend(_json_db_event_rows(opencode_db, horizon))
+    # WAL 残页抢救的桌面端会话（2026-11-29）：与 opencode 来源同口径并入
+    for sr in _opencode_salvage_rows(horizon):
+        events.append((sr["ts"], sr.get("input", 0),
+                       sr.get("output", 0) + sr.get("reasoning", 0),
+                       sr.get("cache_read", 0), sr.get("cache_write", 0),
+                       sr.get("model") or "opencode"))
     mimo_db = next((p for p in _mimocode_db_candidates() if os.path.isfile(p)), None)
     events.extend(_json_db_event_rows(mimo_db, horizon))
     events.extend(_workbuddy_event_rows(horizon))
