@@ -29,6 +29,7 @@ import threading
 import http.client
 import urllib.request
 import urllib.error
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, Any, Tuple, Optional, List
@@ -201,6 +202,246 @@ def mihomo_api_call(endpoint: str, method: str = "GET") -> Tuple[int, Any]:
 
 # ---------- 代理与直连网络请求 ----------
 
+_DIRECT_NET_LOCK = threading.Lock()
+_PHYS_IP_CACHE: Dict[str, Any] = {"ts": 0.0, "ip": None}
+_PHYS_IP_TTL = 60.0
+_DIRECT_DNS_CACHE: Dict[str, Tuple[float, str]] = {}
+_DIRECT_DNS_TTL = 300.0
+_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
+_VIRTUAL_IFACE_WORDS = (
+    "mihomo", "clash", "tailscale", "loopback", "pseudo", "tap", "tun", "utun",
+    "wsl", "vethernet", "hyper-v", "vmware", "virtual", "vbox", "docker",
+    "zerotier", "wireguard", "wg", "sing-box", "nekobox", "openvpn", "radmin", "hamachi",
+)
+
+
+def _is_bad_direct_ip(ip_str: str) -> bool:
+    """判断是否为回环、APIPA 或 Clash Fake-IP (198.18.0.0/15) 等不可直连地址"""
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return True
+    return addr.is_loopback or addr.is_link_local or addr.is_unspecified or (addr in _FAKE_IP_NET)
+
+
+def _invalidate_physical_ip() -> None:
+    with _DIRECT_NET_LOCK:
+        _PHYS_IP_CACHE["ts"] = 0.0
+        _PHYS_IP_CACHE["ip"] = None
+
+
+def _detect_physical_ip(force: bool = False) -> Optional[str]:
+    """探测本机真实出网物理网卡的 IPv4 地址（用于 bind source_address 绕过 TUN 全局路由劫持）。"""
+    now = time.monotonic()
+    with _DIRECT_NET_LOCK:
+        if not force and (now - _PHYS_IP_CACHE["ts"] < _PHYS_IP_TTL) and _PHYS_IP_CACHE["ip"]:
+            return _PHYS_IP_CACHE["ip"]
+
+    try:
+        import psutil
+    except ImportError:
+        return None
+
+    candidates: List[str] = []
+    try:
+        stats = psutil.net_if_stats()
+        for name, addrs in psutil.net_if_addrs().items():
+            lname = name.lower()
+            if any(bad in lname for bad in _VIRTUAL_IFACE_WORDS):
+                continue
+            st = stats.get(name)
+            if st is not None and not st.isup:
+                continue
+            for a in addrs:
+                if getattr(a, "family", None) == socket.AF_INET and not _is_bad_direct_ip(a.address):
+                    candidates.append(a.address)
+    except Exception:
+        return None
+
+    for ip in candidates:
+        for target in (("223.5.5.5", 443), ("119.29.29.29", 443), ("1.1.1.1", 443)):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(1.5)
+            try:
+                s.bind((ip, 0))
+                s.connect(target)
+                with _DIRECT_NET_LOCK:
+                    _PHYS_IP_CACHE["ts"] = time.monotonic()
+                    _PHYS_IP_CACHE["ip"] = ip
+                return ip
+            except Exception:
+                pass
+            finally:
+                s.close()
+    return None
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """绑定物理网卡出口 IP 并直连预解析 IP（保留原始 Host 头），彻底绕过 TUN 与 Fake-IP。"""
+
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, connect_host=None, **kwargs):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address, **kwargs)
+        self._connect_host = connect_host or host
+
+    def connect(self):
+        self.sock = socket.create_connection(
+            (self._connect_host, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """绑定物理网卡出口 IP 并直连预解析 IP（保留真实域名做 TLS SNI 与证书校验）。"""
+
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, context=None, check_hostname=None, connect_host=None, **kwargs):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address,
+                         context=context, check_hostname=check_hostname, **kwargs)
+        self._connect_host = connect_host or host
+
+    def connect(self):
+        sock = socket.create_connection(
+            (self._connect_host, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
+def _doh_query_a(url: str, source_ip: Optional[str], proxy_port: Optional[int] = None,
+                 timeout: float = 2.5) -> Optional[str]:
+    """向 DoH 节点查询 A 记录，过滤 Fake-IP。"""
+    headers = {"Accept": "application/dns-json", "User-Agent": "curl/8", "Connection": "close"}
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        if proxy_port:
+            proxy = f"http://127.0.0.1:{proxy_port}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        else:
+            host = urllib.parse.urlsplit(url).hostname
+            src = (source_ip, 0) if source_ip else None
+
+            class _LitHTTPS(urllib.request.HTTPSHandler):
+                def https_open(self_h, r):
+                    return self_h.do_open(
+                        lambda h, **kw: _PinnedHTTPSConnection(h, source_address=src, connect_host=host, **kw),
+                        r, context=self_h._context, check_hostname=self_h._check_hostname,
+                    )
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LitHTTPS())
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        for ans in data.get("Answer", []):
+            if ans.get("type") == 1:
+                ip_val = str(ans.get("data") or "").strip()
+                if ip_val and not _is_bad_direct_ip(ip_val):
+                    return ip_val
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_direct_ip(host: str, source_ip: Optional[str]) -> Optional[str]:
+    """为直连请求解析真实公网 IP（DoH 优先），避免系统 DNS 返回 Mihomo Fake-IP (198.18.x.x)。"""
+    host = (host or "").strip().strip("[]")
+    if not host:
+        return None
+    try:
+        addr = ipaddress.ip_address(host)
+        return None if (addr.version == 4 and _is_bad_direct_ip(host)) else host
+    except ValueError:
+        pass
+
+    now = time.monotonic()
+    with _DIRECT_NET_LOCK:
+        cached = _DIRECT_DNS_CACHE.get(host)
+        if cached and (now - cached[0] < _DIRECT_DNS_TTL):
+            return cached[1]
+
+    qname = urllib.parse.quote(host, safe="")
+    resolved = (
+        _doh_query_a(f"https://223.5.5.5/resolve?name={qname}&type=A", source_ip, timeout=2.5)
+        or _doh_query_a(f"https://223.6.6.6/resolve?name={qname}&type=A", source_ip, timeout=2.5)
+        or _doh_query_a(f"https://1.1.1.1/dns-query?name={qname}&type=A", source_ip, timeout=2.0)
+    )
+
+    if not resolved:
+        try:
+            for info in socket.getaddrinfo(host, None, socket.AF_INET):
+                cand = info[4][0]
+                if cand and not _is_bad_direct_ip(cand):
+                    resolved = cand
+                    break
+        except Exception:
+            pass
+
+    if not resolved:
+        _, _, port = _get_verge_paths()
+        if port:
+            resolved = _doh_query_a(f"https://1.1.1.1/dns-query?name={qname}&type=A", None, proxy_port=port, timeout=3.0)
+
+    if resolved:
+        with _DIRECT_NET_LOCK:
+            _DIRECT_DNS_CACHE[host] = (time.monotonic(), resolved)
+    return resolved
+
+
+def _build_direct_opener(source_ip: Optional[str]) -> urllib.request.OpenerDirector:
+    src = (source_ip, 0) if source_ip else None
+
+    class _DirectHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            hostname = urllib.parse.urlsplit(req.get_full_url()).hostname or req.host
+            resolved = _resolve_direct_ip(hostname, source_ip)
+            if not resolved:
+                raise urllib.error.URLError(f"DNS_BLOCKED_OR_FAKE_IP:{hostname}")
+            return self.do_open(
+                lambda h, **kw: _PinnedHTTPConnection(h, source_address=src, connect_host=resolved, **kw),
+                req,
+            )
+
+    class _DirectHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            hostname = urllib.parse.urlsplit(req.get_full_url()).hostname or req.host
+            resolved = _resolve_direct_ip(hostname, source_ip)
+            if not resolved:
+                raise urllib.error.URLError(f"DNS_BLOCKED_OR_FAKE_IP:{hostname}")
+            return self.do_open(
+                lambda h, **kw: _PinnedHTTPSConnection(h, source_address=src, connect_host=resolved, **kw),
+                req, context=self._context, check_hostname=self._check_hostname,
+            )
+
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _DirectHTTPHandler(),
+        _DirectHTTPSHandler(),
+    )
+
+
+def _open_direct_url(req: urllib.request.Request, timeout: float = 5.0):
+    """通过物理网卡出口 IP + DoH 预解析直连发起请求，绕过本地代理端口与 TUN 虚拟网卡。"""
+    source_ip = _detect_physical_ip()
+    try:
+        return _build_direct_opener(source_ip).open(req, timeout=timeout)
+    except (urllib.error.URLError, OSError):
+        if source_ip:
+            _invalidate_physical_ip()
+            new_ip = _detect_physical_ip(force=True)
+            if new_ip and new_ip != source_ip:
+                return _build_direct_opener(new_ip).open(req, timeout=timeout)
+        raise
+
+
 def _fetch_proxied(url: str, port: int, timeout: float = 6.0) -> Tuple[Optional[bytes], Optional[str]]:
     proxy = f"http://127.0.0.1:{port}"
     req = urllib.request.Request(url, headers={
@@ -224,9 +465,8 @@ def _fetch_direct(url: str, timeout: float = 5.0) -> Tuple[Optional[bytes], Opti
         "Accept": "application/json, text/plain, */*",
         "Connection": "close"
     })
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 空 handler 绕过本地代理
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with _open_direct_url(req, timeout=timeout) as resp:
             return resp.read(), None
     except urllib.error.HTTPError as error:
         return None, f"HTTP_{error.code}"
@@ -262,9 +502,10 @@ def _parse_cf_trace(raw: bytes) -> Dict[str, Any]:
 
 
 def _fetch_cf_trace(port: Optional[int]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Cloudflare 视角（1.1.1.1 主源 → www.cloudflare.com 兜底）；port=None 走直连"""
+    """Cloudflare 视角（代理侧 1.1.1.1 主源 → www.cloudflare.com 兜底；直连侧优先 www.cloudflare.com 防 1.1.1.1 阻断拖慢）"""
     last_err = None
-    for url in CF_TRACE_URLS:
+    urls = CF_TRACE_URLS if port else (CF_TRACE_URLS[1], CF_TRACE_URLS[0])
+    for url in urls:
         raw, err = (_fetch_proxied(url, port, timeout=5.0) if port else _fetch_direct(url, timeout=5.0))
         if raw:
             trace = _parse_cf_trace(raw)
@@ -770,10 +1011,14 @@ def _fetch_ping0(ip: str, api_key: str, port: Optional[int]) -> Dict[str, Any]:
     html = None
     last_err = None
     for p in routes:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{p}", "https": f"http://127.0.0.1:{p}"})) if p else urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             req = urllib.request.Request(url, headers=ping0_headers)
-            with opener.open(req, timeout=6.0) as resp:
+            if p:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{p}", "https": f"http://127.0.0.1:{p}"}))
+                ctx_mgr = opener.open(req, timeout=6.0)
+            else:
+                ctx_mgr = _open_direct_url(req, timeout=6.0)
+            with ctx_mgr as resp:
                 text = resp.read().decode("utf-8", errors="replace")
                 if "AliyunCaptcha" not in text and len(text) > 5000:
                     html = text
@@ -1497,6 +1742,22 @@ def probe_current_ip(force: bool = False) -> Dict[str, Any]:
     _apply_ext_sources(result["direct_egress"], fetched["cf_direct"], fetched["ipinfo_direct"],
                        fetched["ipsb_direct"], fetched["ipwho_direct"])
 
+    # 若 ip-api 偶发失败，从已成功的直连扩展源回填主 IP 与地理/运营商字段，避免整卡空白及跳过深度画像
+    de = result["direct_egress"]
+    if not de.get("ip"):
+        for src_key in ("ipsb", "ipwho", "ipinfo", "cloudflare"):
+            blk = de.get(src_key) or {}
+            if blk.get("status") == "ok" and blk.get("ip"):
+                de["ip"] = blk["ip"]
+                de["country"] = blk.get("country") or blk.get("loc")
+                de["region"] = blk.get("region")
+                de["city"] = blk.get("city")
+                de["isp"] = blk.get("isp") or blk.get("org")
+                de["asn"] = blk.get("asn")
+                de["status"] = f"ok_{src_key}_fallback"
+                de["error"] = None
+                break
+
     # 6. IPPure 官方报告（ip-basic / ip-risk / botclass，一次复用连接查两侧出口）
     side_ips = [result[k].get("ip") for k in ("proxy_egress", "direct_egress")]
     ippure_map = _ippure_reports([ip for ip in side_ips if ip], port)
@@ -1521,10 +1782,10 @@ def probe_current_ip(force: bool = False) -> Dict[str, Any]:
         deep_jobs["ipapi_is_proxy"] = lambda: _fetch_ipapi_is(p_ip, ipapi_is_key, port)
     d_ip = result["direct_egress"].get("ip")
     if d_ip:
-        deep_jobs["scam_direct"] = lambda: _fetch_scamalytics(d_ip, None)
-        deep_jobs["ipqs_direct"] = lambda: _fetch_ipqs(d_ip, ipqs_key, None)
-        deep_jobs["ping0_direct"] = lambda: _fetch_ping0(d_ip, ping0_key, None)
-        deep_jobs["ipapi_is_direct"] = lambda: _fetch_ipapi_is(d_ip, ipapi_is_key, None)
+        deep_jobs["scam_direct"] = lambda: _fetch_scamalytics(d_ip, port)
+        deep_jobs["ipqs_direct"] = lambda: _fetch_ipqs(d_ip, ipqs_key, port)
+        deep_jobs["ping0_direct"] = lambda: _fetch_ping0(d_ip, ping0_key, port)
+        deep_jobs["ipapi_is_direct"] = lambda: _fetch_ipapi_is(d_ip, ipapi_is_key, port)
 
     if deep_jobs:
         with ThreadPoolExecutor(max_workers=min(len(deep_jobs), 6)) as pool:
