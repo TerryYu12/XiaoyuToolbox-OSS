@@ -231,6 +231,9 @@ class TestModelEffortConsolidation(unittest.TestCase):
             stats_api._AG_MEM.update({"loaded": False, "data": {}})
 
             with patch.object(stats_api, "ANTIGRAVITY_DB", os.path.join(td, "missing.db")), \
+                 patch.object(stats_api, "ANTIGRAVITY_CLI_DB", os.path.join(td, "missing_cli.db")), \
+                 patch.object(stats_api, "_AG_BRAIN_DIR", ""), \
+                 patch.object(stats_api, "_AG_CLI_BRAIN_DIR", ""), \
                  patch.object(stats_api, "_ls_info", return_value=(None, None)):
                 res = stats_api.antigravity_tokens()
 
@@ -632,6 +635,7 @@ class TestModelEffortConsolidation(unittest.TestCase):
             stats_api._AG_MEM.update({"loaded": False, "data": {}})
 
             with patch.object(stats_api, "ANTIGRAVITY_DB", ag_db), \
+                 patch.object(stats_api, "ANTIGRAVITY_CLI_DB", os.path.join(td, "missing_cli.db")), \
                  patch.object(stats_api, "_AG_BRAIN_DIR", brain_dir), \
                  patch.object(stats_api, "_AG_CLI_BRAIN_DIR", ""), \
                  patch.object(stats_api, "_AG_CLI_LOG_DIR", ""), \
@@ -720,6 +724,7 @@ class TestModelEffortConsolidation(unittest.TestCase):
             stats_api._AG_CLI_LOG_MEM["cid_models"].clear()
 
             with patch.object(stats_api, "ANTIGRAVITY_DB", ag_db), \
+                 patch.object(stats_api, "ANTIGRAVITY_CLI_DB", os.path.join(td, "missing_cli.db")), \
                  patch.object(stats_api, "_AG_BRAIN_DIR", ide_brain), \
                  patch.object(stats_api, "_AG_CLI_BRAIN_DIR", cli_brain), \
                  patch.object(stats_api, "_AG_CLI_LOG_DIR", cli_log_dir), \
@@ -736,6 +741,112 @@ class TestModelEffortConsolidation(unittest.TestCase):
             self.assertEqual(res["models"][0]["model"], "Gemini 4 Neon")
             self.assertEqual(len(native), 1)
             self.assertEqual(native[0]["model"], "Gemini 4 Neon")
+
+    def test_ag_cli_db_zero_mtime_and_orphan_brain_multiday(self):
+        import datetime
+
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        old_utc = now_utc - datetime.timedelta(days=5)
+        ts_old = old_utc.isoformat().replace("+00:00", "Z")
+        ts_now = (now_utc - datetime.timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+        today_local = now_utc.astimezone().strftime("%Y-%m-%d")
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = os.path.join(td, "antigravity_agg.json")
+            ide_db = os.path.join(td, "ide.db")
+            cli_db = os.path.join(td, "cli.db")
+            for p in (ide_db, cli_db):
+                con = sqlite3.connect(p)
+                con.execute(
+                    "CREATE TABLE conversation_summaries "
+                    "(conversation_id TEXT PRIMARY KEY, last_modified_time TEXT, title TEXT)"
+                )
+                con.commit()
+                con.close()
+
+            cid_cli_only = "aaaaaaaa-1111-2222-3333-444444444444"
+            cid_zero_mtime = "bbbbbbbb-1111-2222-3333-444444444444"
+            cid_orphan = "cccccccc-1111-2222-3333-444444444444"
+
+            con = sqlite3.connect(cli_db)
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                (cid_cli_only, ts_now, "cli-only"),
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                (cid_zero_mtime, "0001-01-01 00:00:00+00:00", "zero-mtime"),
+            )
+            con.commit()
+            con.close()
+
+            ide_brain = os.path.join(td, "ide_brain")
+            cli_brain = os.path.join(td, "cli_brain")
+            for cdir in (
+                os.path.join(ide_brain),
+                os.path.join(cli_brain, cid_cli_only, ".system_generated", "logs"),
+                os.path.join(cli_brain, cid_zero_mtime, ".system_generated", "logs"),
+                os.path.join(cli_brain, cid_orphan, ".system_generated", "logs"),
+            ):
+                os.makedirs(cdir, exist_ok=True)
+
+            # 1) CLI-only DB 会话（今日 Hydrogen）
+            with open(os.path.join(cli_brain, cid_cli_only, ".system_generated", "logs", "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "PLANNER_RESPONSE", "created_at": ts_now,
+                    "model": "gemini-4-hydrogen-high",
+                    "input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 3000, "status": "DONE",
+                }) + "\n")
+
+            # 2) DB mtime 为 0001-01-01 占位的多日会话（5天前 Argon + 今日 Hydrogen）
+            with open(os.path.join(cli_brain, cid_zero_mtime, ".system_generated", "logs", "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "PLANNER_RESPONSE", "created_at": ts_old,
+                    "model": "gemini-4-argon-high",
+                    "input_tokens": 400, "output_tokens": 50, "cache_read_tokens": 50, "status": "DONE",
+                }) + "\n")
+                f.write(json.dumps({
+                    "type": "PLANNER_RESPONSE", "created_at": ts_now,
+                    "model": "gemini-4-hydrogen-xhigh",
+                    "input_tokens": 500, "output_tokens": 100, "cache_read_tokens": 1400, "status": "DONE",
+                }) + "\n")
+
+            # 3) 未入任何 DB 的 brain 会话（今日 Hydrogen）
+            with open(os.path.join(cli_brain, cid_orphan, ".system_generated", "logs", "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "type": "PLANNER_RESPONSE", "created_at": ts_now,
+                    "model": "gemini-4-hydrogen-medium",
+                    "input_tokens": 300, "output_tokens": 80, "cache_read_tokens": 620, "status": "DONE",
+                }) + "\n")
+
+            stats_api._AG_CACHE_FILE = cache_file
+            stats_api._AG_MEM.clear()
+            stats_api._AG_MEM.update({"loaded": False, "data": {}})
+
+            with patch.object(stats_api, "ANTIGRAVITY_DB", ide_db), \
+                 patch.object(stats_api, "ANTIGRAVITY_CLI_DB", cli_db), \
+                 patch.object(stats_api, "_AG_BRAIN_DIR", ide_brain), \
+                 patch.object(stats_api, "_AG_CLI_BRAIN_DIR", cli_brain), \
+                 patch.object(stats_api, "_AG_CLI_LOG_DIR", ""), \
+                 patch.object(stats_api, "_AG_CLI_MAIN_LOG", ""), \
+                 patch.object(stats_api, "_ls_info", return_value=(None, None)):
+                today_start = datetime.datetime.strptime(today_local, "%Y-%m-%d").timestamp()
+                res_today = stats_api.antigravity_tokens(since=today_start)
+                res_all = stats_api.antigravity_tokens()
+
+            self.assertTrue(res_today["available"])
+            self.assertEqual(res_today["requests"], 3)
+            self.assertEqual(res_today["total_tokens"], 4200 + 2000 + 1000)
+            by_today = {m["model"]: m for m in res_today["models"]}
+            # 精确按日拆分：今日窗口只含 Hydrogen，不混入 5 天前的 Argon
+            self.assertEqual(list(by_today.keys()), ["Gemini 4 Hydrogen"])
+            self.assertEqual(by_today["Gemini 4 Hydrogen"]["requests"], 3)
+            self.assertEqual(by_today["Gemini 4 Hydrogen"]["total_tokens"], 7200)
+
+            by_all = {m["model"]: m for m in res_all["models"]}
+            self.assertEqual(sorted(by_all.keys()), ["Gemini 4 Argon", "Gemini 4 Hydrogen"])
+            self.assertEqual(by_all["Gemini 4 Argon"]["total_tokens"], 500)
+            self.assertEqual(by_all["Gemini 4 Hydrogen"]["total_tokens"], 7200)
 
 
 if __name__ == "__main__":

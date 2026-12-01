@@ -85,6 +85,10 @@
     toolsData: null,
     healthData: null,
     generatedAt: '',
+    _loadSeq: 0,                  // 并发/切窗世代号，防慢请求乱序覆盖
+    _loading: false,
+    _lastLoadTs: 0,
+    _lastLoadDay: '',
     clipData: null,               // 剪贴板历史 {ok,enabled,total,max_items,items}
     clipSearch: '',               // 剪贴板页搜索词
     clipMaxId: 0                  // 已见最大条目 id（新条目高亮用）
@@ -1349,12 +1353,46 @@
     }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
   }
 
+  function zpSummaryRefreshInterval() {
+    // 今日/7天/自定义 60s 自动静默刷新；30天/全部 扫描耗时约 2.6s，放宽到 120s
+    return (state.timeWindow === '30' || state.timeWindow === 'all') ? 120000 : 60000;
+  }
+
+  function zpMaybeRefreshSummary(minAgeMs) {
+    if (document.hidden || !isDashboardActive() || state._loading) return;
+    const today = zpLocalDateKey(new Date());
+    const dayRolled = state._lastLoadDay && state._lastLoadDay !== today;
+    const age = Date.now() - (state._lastLoadTs || 0);
+    if (dayRolled || age >= minAgeMs) {
+      loadData({ silent: true });
+    }
+  }
+
+  let _zpResumeBound = false;
+  function zpBindResumeEvents() {
+    if (_zpResumeBound) return;
+    _zpResumeBound = true;
+    const onResume = () => {
+      if (document.hidden || !isDashboardActive()) return;
+      if (Date.now() - (ZP_STATE.ts || 0) >= 15000) zpFetch();
+      zpMaybeRefreshSummary(30000);
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', onResume);
+  }
+
   function zpStartTimer() {
+    zpBindResumeEvents();
     if (ZP_STATE.timer) clearInterval(ZP_STATE.timer);
     ZP_STATE.timer = setInterval(() => {
       const pg = zpEl('pgDash');
-      if (pg && pg.classList.contains('on')) zpFetch();
+      if (pg && pg.classList.contains('on') && !document.hidden) zpFetch();
     }, 30000);
+    // 汇总区（KPI / 模型占比 / Agent 卡）自动静默刷新 + 跨零点自动切日
+    if (ZP_STATE.summaryTimer) clearInterval(ZP_STATE.summaryTimer);
+    ZP_STATE.summaryTimer = setInterval(() => {
+      zpMaybeRefreshSummary(zpSummaryRefreshInterval());
+    }, 15000);
     // 时钟卡：1s 直更（页面不可见时 zpRenderClock 内部跳过）
     if (ZP_STATE.clockTimer) clearInterval(ZP_STATE.clockTimer);
     zpRenderClock();
@@ -1363,13 +1401,13 @@
     if (ZP_STATE.sysmonTimer) clearInterval(ZP_STATE.sysmonTimer);
     ZP_STATE.sysmonTimer = setInterval(() => {
       const pg = zpEl('pgDash');
-      if (pg && pg.classList.contains('on')) zpSysmonLoad();
+      if (pg && pg.classList.contains('on') && !document.hidden) zpSysmonLoad();
     }, 3000);
     // 天气卡：30 分钟自动刷新（后端另有 30 分钟数据缓存）
     if (ZP_STATE.weatherTimer) clearInterval(ZP_STATE.weatherTimer);
     ZP_STATE.weatherTimer = setInterval(() => {
       const pg = zpEl('pgDash');
-      if (pg && pg.classList.contains('on') && ZP_STATE.weatherCity) zpWeatherFetch(true);
+      if (pg && pg.classList.contains('on') && !document.hidden && ZP_STATE.weatherCity) zpWeatherFetch(true);
     }, 30 * 60 * 1000);
   }
 
@@ -4160,29 +4198,42 @@
     }
   }
 
-  async function loadData() {
-        // 检查更新按钮与顶部提示绑定
-    const btnCheckUpdate = document.getElementById("btnCheckUpdateManual");
-    if (btnCheckUpdate) {
-      btnCheckUpdate.addEventListener("click", () => checkAppUpdate(true));
+  let _updateHooksBound = false;
+  async function loadData(opts = {}) {
+    const silent = !!(opts && opts.silent);
+    if (silent && state._loading) return;
+
+    // 检查更新按钮与顶部提示绑定（仅首次绑定，避免定时刷新重复挂监听器）
+    if (!_updateHooksBound) {
+      _updateHooksBound = true;
+      const btnCheckUpdate = document.getElementById("btnCheckUpdateManual");
+      if (btnCheckUpdate) {
+        btnCheckUpdate.addEventListener("click", () => checkAppUpdate(true));
+      }
+      const topUpdateBadge = document.getElementById("updateAvailBadge");
+      if (topUpdateBadge) {
+        topUpdateBadge.addEventListener("click", () => {
+          location.hash = "#/status";
+          setTimeout(() => {
+            document.getElementById("cardAppUpdate")?.scrollIntoView({ behavior: "smooth" });
+          }, 150);
+        });
+      }
     }
-    const topUpdateBadge = document.getElementById("updateAvailBadge");
-    if (topUpdateBadge) {
-      topUpdateBadge.addEventListener("click", () => {
-        location.hash = "#/status";
-        setTimeout(() => {
-          document.getElementById("cardAppUpdate")?.scrollIntoView({ behavior: "smooth" });
-        }, 150);
-      });
-    }
+
+    const seq = ++state._loadSeq;
+    state._loading = true;
+    state._lastLoadDay = zpLocalDateKey(new Date());
 
     const refreshBtn = document.getElementById('refreshBtn');
-    if (refreshBtn) refreshBtn.classList.add('spinning');
-    // 仪表盘刷新按钮同显忙碌态：改时间范围时也有反馈（此前点完像没反应）
     const zpRefreshBtn = document.getElementById('zpRefreshBtn');
-    if (zpRefreshBtn) zpRefreshBtn.classList.add('spinning');
+    if (!silent) {
+      if (refreshBtn) refreshBtn.classList.add('spinning');
+      // 仪表盘刷新按钮同显忙碌态：改时间范围时也有反馈（此前点完像没反应）
+      if (zpRefreshBtn) zpRefreshBtn.classList.add('spinning');
+    }
 
-    state.toolsLoading = true;
+    if (!silent) state.toolsLoading = true;
     // 自定义范围传 ?start=（UTC 秒，后端各统计直通 since）；预设仍传 days
     const winParam = (state.timeWindow === 'custom' && state.customStart)
       ? `start=${Math.floor(state.customStart / 1000)}`
@@ -4208,6 +4259,7 @@
       await Promise.all(requests.map(async req => {
         try {
           const value = await fetchWithRetry(req.url, req.timeout, 1);
+          if (seq !== state._loadSeq) return;
           successCount++;
           if (state.dataSourceType !== 'live') {
             // 至少有一个接口成功即切实时态，降级不粘滞
@@ -4215,6 +4267,7 @@
           }
           applyLoadResult(req.key, value);
         } catch (err) {
+          if (seq !== state._loadSeq) return;
           failedKeys.push(req.key);
           if (req.key === 'tools') state.toolsLoading = false;
           if (req.key === 'modelSources') {
@@ -4225,13 +4278,18 @@
         }
       }));
 
+      if (seq !== state._loadSeq) return;
+      state._lastLoadTs = Date.now();
+
       // 仅当全部接口彻底失败（后端服务未启动）时才降级为纯样本兜底
       if (successCount === 0) {
-        state.dataSourceType = 'sample';
-        state.dataSourceStatusText = '本地样本 (服务离线)';
-        state.modelSourcesData = null;
-        state.modelSourcesError = null;
-        initFallback();
+        if (!silent || state.dataSourceType !== 'live') {
+          state.dataSourceType = 'sample';
+          state.dataSourceStatusText = '本地样本 (服务离线)';
+          state.modelSourcesData = null;
+          state.modelSourcesError = null;
+          initFallback();
+        }
         return;
       }
 
@@ -4261,13 +4319,17 @@
       zpRenderStatic();
       updatePanelSummaries();
     } catch (err) {
+      if (seq !== state._loadSeq) return;
       console.warn('[StatsAPI] loadData 流程捕获异常:', err);
       if (state.dataSourceType !== 'live') {
         initFallback();
       }
     } finally {
-      if (refreshBtn) refreshBtn.classList.remove('spinning');
-      if (zpRefreshBtn) zpRefreshBtn.classList.remove('spinning');
+      if (seq === state._loadSeq) {
+        state._loading = false;
+        if (refreshBtn) refreshBtn.classList.remove('spinning');
+        if (zpRefreshBtn) zpRefreshBtn.classList.remove('spinning');
+      }
     }
   }
 
@@ -11744,6 +11806,7 @@
         renderDailyChart();
         zpRenderStatic();
         zpRenderLive();
+        zpMaybeRefreshSummary(30000);
       }
       zpFetch();
     } else {
@@ -11892,6 +11955,7 @@
     if (refreshBtn) {
       refreshBtn.addEventListener('click', () => {
         loadData();
+        if (isDashboardActive()) zpFetch(true);
         fetchToolboxStatus();
         if (location.hash === '#/ai') loadAiNews(state.aiCategory);
       });

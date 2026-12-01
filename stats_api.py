@@ -40,6 +40,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import datetime
@@ -1387,6 +1388,8 @@ ZCODE_AGENTS = os.path.expanduser(r"~\.zcode\cli\agents")
 ZCODE_DB = os.path.expanduser(r"~\.zcode\cli\db\db.sqlite")
 ANTIGRAVITY_DB = os.path.expanduser(
     r"~\.gemini\antigravity\conversation_summaries.db")
+ANTIGRAVITY_CLI_DB = os.path.expanduser(
+    r"~\.gemini\antigravity-cli\conversation_summaries.db")
 # Antigravity 语言服务器端点缓存（端口/令牌每次启动都变）
 _LS_CACHE = {"ts": 0, "port": None, "token": None}
 
@@ -2260,6 +2263,7 @@ def _base_dir():
 
 _AG_CACHE_FILE = os.path.join(_base_dir(), "antigravity_agg.json")
 _AG_MEM = {"loaded": False, "data": {}}
+_AG_LOCK = threading.RLock()
 
 
 def _ls_call(method, body, timeout=60):
@@ -2289,31 +2293,43 @@ _strip_ag_effort = _strip_model_effort
 
 
 def _ag_load_cache():
-    if _AG_MEM["loaded"]:
+    with _AG_LOCK:
+        if _AG_MEM["loaded"]:
+            return _AG_MEM["data"]
+        try:
+            with open(_AG_CACHE_FILE, encoding="utf-8") as f:
+                _AG_MEM["data"] = json.load(f)
+        except Exception:
+            _AG_MEM["data"] = {}
+        _AG_MEM["loaded"] = True
+        dyn_map = _AG_MEM["data"].get("_model_map")
+        if isinstance(dyn_map, dict):
+            for k, v in dyn_map.items():
+                if isinstance(k, str) and isinstance(v, str) and v:
+                    cleaned = _strip_ag_effort(v)
+                    if k == "MODEL_PLACEHOLDER_M669" and cleaned != "Orchestrator (Executor)":
+                        continue
+                    _ANTIGRAVITY_MODEL_MAP[k] = cleaned
         return _AG_MEM["data"]
-    try:
-        with open(_AG_CACHE_FILE, encoding="utf-8") as f:
-            _AG_MEM["data"] = json.load(f)
-    except Exception:
-        _AG_MEM["data"] = {}
-    _AG_MEM["loaded"] = True
-    dyn_map = _AG_MEM["data"].get("_model_map")
-    if isinstance(dyn_map, dict):
-        for k, v in dyn_map.items():
-            if isinstance(k, str) and isinstance(v, str) and v:
-                cleaned = _strip_ag_effort(v)
-                if k == "MODEL_PLACEHOLDER_M669" and cleaned != "Orchestrator (Executor)":
-                    continue
-                _ANTIGRAVITY_MODEL_MAP[k] = cleaned
-    return _AG_MEM["data"]
 
 def _ag_save_cache(data):
-    _AG_MEM["data"] = data
-    try:
-        with open(_AG_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    except Exception:
-        pass
+    with _AG_LOCK:
+        _AG_MEM["data"] = data
+        tmp_path = None
+        try:
+            cache_dir = os.path.dirname(_AG_CACHE_FILE) or "."
+            os.makedirs(cache_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix=".ag_agg_", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp_path, _AG_CACHE_FILE)
+            tmp_path = None
+        except Exception:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
 
 _AG_BRAIN_DIR = os.path.expanduser(r"~\.gemini\antigravity\brain")
@@ -2708,6 +2724,28 @@ def _antigravity_native_rows(since_ts=None):
     return out
 
 
+def _ag_local_day(ts_str):
+    """将 ISO 时间戳转换为本地自然日 YYYY-MM-DD。"""
+    if not ts_str or not isinstance(ts_str, str):
+        return ""
+    try:
+        return datetime.datetime.fromisoformat(
+            ts_str.replace("Z", "+00:00")
+        ).astimezone().strftime("%Y-%m-%d")
+    except Exception:
+        return ts_str[:10]
+
+
+def _ag_iso_to_epoch(ts_str):
+    """解析 ISO 时间戳为 Unix 秒；无效或 0001 年占位值返回 0.0。"""
+    if not ts_str or not isinstance(ts_str, str) or ts_str.startswith("0001-"):
+        return 0.0
+    try:
+        return datetime.datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
 def _ag_agg_from_transcript(cid, mtime, title, fallback_model=""):
     """LS RPC 不可用时，从本机 IDE/CLI brain/<cid>/transcript.jsonl 兜底聚合会话模型与用量。"""
     tr_path, st, is_cli = _ag_find_transcript(cid)
@@ -2717,6 +2755,7 @@ def _ag_agg_from_transcript(cid, mtime, title, fallback_model=""):
     steps = 0
     inp = out = cache_r = 0
     byday = {}
+    byday_models = {}
     models = {}
     fb = fallback_model or ""
     try:
@@ -2740,15 +2779,7 @@ def _ag_agg_from_transcript(cid, mtime, title, fallback_model=""):
                 inp += i
                 out += o
                 cache_r += cr
-                cat = d.get("created_at") or ""
-                day = ""
-                if cat:
-                    try:
-                        day = datetime.datetime.fromisoformat(
-                            cat.replace("Z", "+00:00")
-                        ).astimezone().strftime("%Y-%m-%d")
-                    except Exception:
-                        day = cat[:10]
+                day = _ag_local_day(d.get("created_at") or "")
                 if day:
                     b = byday.setdefault(day, [0, 0, 0, 0])
                     b[0] += 1
@@ -2770,6 +2801,12 @@ def _ag_agg_from_transcript(cid, mtime, title, fallback_model=""):
                 me[1] += i
                 me[2] += o
                 me[3] += cr
+                if day:
+                    dm = byday_models.setdefault(day, {}).setdefault(mname, [0, 0, 0, 0])
+                    dm[0] += 1
+                    dm[1] += i
+                    dm[2] += o
+                    dm[3] += cr
     except OSError:
         return None
     if calls == 0:
@@ -2778,215 +2815,296 @@ def _ag_agg_from_transcript(cid, mtime, title, fallback_model=""):
         "mtime": mtime, "summary": (title or ""),
         "steps": steps, "calls": calls,
         "input": inp, "output": out, "cache_read": cache_r,
-        "byday": byday, "models": models,
+        "byday": byday, "byday_models": byday_models, "models": models,
         "source": "transcript",
         "tr_key": [st.st_size, int(st.st_mtime)],
     }
 
 
 def antigravity_tokens(days=None, max_conversations=30, since=None):
-    """Antigravity 真实 token 用量（本地 LS RPC + 本机 IDE/CLI transcript 兜底 + 本地 DB 全量历史）。
+    """Antigravity 真实 token 用量（本地 LS RPC + 本机 IDE/CLI transcript 兜底 + IDE/CLI DB 全量历史）。
 
-    权威会话源：`~/.gemini/antigravity/conversation_summaries.db`（含桌面端与 CLI 全量会话）
+    会话源：合并 `~/.gemini/antigravity/conversation_summaries.db`、
+           `~/.gemini/antigravity-cli/conversation_summaries.db` 以及两路 `brain/*/transcript.jsonl`
     记账源：优先本地 LS `GetCascadeTrajectorySteps`；LS 离线或鉴权受限（如 401）时降级直读 IDE/CLI `transcript.jsonl`。
-    缓存：按 (conversation_id, last_modified_time) 持久化在 `antigravity_agg.json`。
+    缓存：按 (conversation_id, last_modified_time / tr_key) 持久化在 `antigravity_agg.json`。
     优雅降级：LS 离线时无缝读取全量持久化历史缓存与本地 transcript，不灰显或丢失指标。
     """
     import urllib.error
-    cache = _ag_load_cache()
-    changed = False
+    with _AG_LOCK:
+        cache = _ag_load_cache()
+        changed = False
 
-    # LS 在线状态（离线只能读缓存/transcript）
-    ls_alive = False
-    try:
-        port, token = _ls_info()
-        if port:
-            ls_alive = True
-            _sync_ag_model_map(min_interval=300.0)
-    except Exception:
-        pass
-
-    # 会话清单：本地 DB 优先，LS 兜底
-    conv_items = []
-    if os.path.exists(ANTIGRAVITY_DB):
+        # LS 在线状态（离线只能读缓存/transcript）
+        ls_alive = False
         try:
-            con = _ro(ANTIGRAVITY_DB)
-            rows = con.execute(
-                "SELECT conversation_id, last_modified_time, title "
-                "FROM conversation_summaries ORDER BY last_modified_time DESC"
-            ).fetchall()
-            con.close()
-            conv_items = [(r[0], r[1] or "", r[2] or "") for r in rows]
-        except Exception:
-            conv_items = []
-
-    if not conv_items and ls_alive:
-        try:
-            trajs = _ls_call("GetAllCascadeTrajectories", {})
-            sums = trajs.get("trajectorySummaries", {}) or {}
-            conv_items = [(cid, s.get("lastModifiedTime") or "", s.get("summary") or "")
-                          for cid, s in sums.items()]
+            port, token = _ls_info()
+            if port:
+                ls_alive = True
+                _sync_ag_model_map(min_interval=300.0)
         except Exception:
             pass
 
-    # 逐会话取步级记账（近期会话优先 LS RPC；离线/超窗会话直读本机 IDE/CLI transcript.jsonl）
-    if conv_items:
-        fetch_budget = 10
-        for idx, (cid, mtime, title) in enumerate(conv_items):
-            c = cache.get(cid)
-            if c and c.get("mtime") == mtime:
-                if c.get("source") != "transcript":
-                    continue
-                _, st_tr, _ = _ag_find_transcript(cid)
-                if not st_tr or [st_tr.st_size, int(st_tr.st_mtime)] == c.get("tr_key"):
-                    continue
-
-            steps = None
-            if idx < max_conversations and ls_alive and fetch_budget > 0:
-                try:
-                    steps = _ls_call("GetCascadeTrajectorySteps", {"cascadeId": cid},
-                                     timeout=15).get("steps", [])
-                except urllib.error.HTTPError as e:
-                    if e.code in (401, 403):
-                        ls_alive = False
-                except Exception:
-                    pass
-
-            if steps is not None:
-                calls = 0
-                inp = out = cache_r = 0
-                byday = {}
-                models = {}
-                for st in steps:
-                    md = st.get("metadata") or {}
-                    mu = md.get("modelUsage")
-                    if not mu:
+        # 会话清单：合并 IDE DB + CLI DB，并扫描两路 brain/transcript 补漏（覆盖未入库或 0001 占位的活跃会话）
+        conv_map = {}
+        for db_path in (ANTIGRAVITY_DB, ANTIGRAVITY_CLI_DB):
+            if not db_path or not os.path.exists(db_path):
+                continue
+            try:
+                con = _ro(db_path)
+                rows = con.execute(
+                    "SELECT conversation_id, last_modified_time, title "
+                    "FROM conversation_summaries ORDER BY last_modified_time DESC"
+                ).fetchall()
+                con.close()
+                for cid, raw_m, raw_t in rows:
+                    if not cid:
                         continue
-                    calls += 1
-                    i = int(mu.get("inputTokens") or 0)
-                    o = int(mu.get("outputTokens") or 0)
-                    cr = int(mu.get("cacheReadTokens") or 0)
-                    inp += i
-                    out += o
-                    cache_r += cr
-                    day = (md.get("createdAt") or "")[:10]
-                    if day:
-                        b = byday.setdefault(day, [0, 0, 0, 0])
-                        b[0] += 1
-                        b[1] += i
-                        b[2] += o
-                        b[3] += cr
-                    gm = md.get("generatorModel")
-                    name = gm if isinstance(gm, str) else mu.get("model") or "(unknown)"
-                    m_entry = models.setdefault(name, [0, 0, 0, 0])
-                    m_entry[0] += 1
-                    m_entry[1] += i
-                    m_entry[2] += o
-                    m_entry[3] += cr
+                    mt = "" if not raw_m or str(raw_m).startswith("0001-") else str(raw_m)
+                    tt = raw_t or ""
+                    prev = conv_map.get(cid)
+                    if prev is None:
+                        conv_map[cid] = [mt, tt]
+                    else:
+                        if _ag_iso_to_epoch(mt) > _ag_iso_to_epoch(prev[0]):
+                            prev[0] = mt
+                        if tt and not prev[1]:
+                            prev[1] = tt
+            except Exception:
+                pass
 
-                if calls > 0:
-                    cache[cid] = {
-                        "mtime": mtime, "summary": (title or ""),
-                        "steps": len(steps), "calls": calls,
-                        "input": inp, "output": out, "cache_read": cache_r,
-                        "byday": byday, "models": models,
-                    }
-                    changed = True
-                    fetch_budget -= 1
+        tr_stats = {}
+        for bdir, is_cli in ((_AG_BRAIN_DIR, False), (_AG_CLI_BRAIN_DIR, True)):
+            if not bdir or not os.path.isdir(bdir):
+                continue
+            try:
+                entries = os.scandir(bdir)
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_dir():
                     continue
+                cid = entry.name
+                tr_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    st_tr = os.stat(tr_path)
+                except OSError:
+                    continue
+                if cid not in tr_stats:
+                    tr_stats[cid] = (tr_path, st_tr, is_cli)
+                tr_iso = datetime.datetime.fromtimestamp(
+                    st_tr.st_mtime, datetime.timezone.utc
+                ).strftime("%Y-%m-%d %H:%M:%S+00:00")
+                prev = conv_map.get(cid)
+                if prev is None:
+                    conv_map[cid] = [tr_iso, ""]
+                elif not prev[0] or st_tr.st_mtime > _ag_iso_to_epoch(prev[0]) + 5:
+                    prev[0] = tr_iso
 
-            fb_model = ""
-            if c and isinstance(c.get("models"), dict) and c["models"]:
-                def _fb_w(m):
-                    v = c["models"].get(m)
-                    return v[0] if isinstance(v, (list, tuple)) else (v or 0)
-                fb_model = max(c["models"], key=_fb_w)
-            agg = _ag_agg_from_transcript(cid, mtime, title, fallback_model=fb_model)
-            if agg and agg.get("calls", 0) > 0:
-                cache[cid] = agg
-                changed = True
+        if not conv_map and ls_alive:
+            try:
+                trajs = _ls_call("GetAllCascadeTrajectories", {})
+                sums = trajs.get("trajectorySummaries", {}) or {}
+                for cid, s in sums.items():
+                    conv_map[cid] = [s.get("lastModifiedTime") or "", s.get("summary") or ""]
+            except Exception:
+                pass
 
-    if changed:
-        _ag_save_cache(cache)
+        conv_items = sorted(
+            ((cid, v[0], v[1]) for cid, v in conv_map.items()),
+            key=lambda x: x[1],
+            reverse=True,
+        )
 
-    if not cache:
-        return {"name": "Antigravity", "available": False,
-                "reason": "未找到任何 Antigravity 会话数据（LS 离线且无本地缓存）"}
+        # 逐会话取步级记账（近期会话优先 LS RPC；离线/超窗会话直读本机 IDE/CLI transcript.jsonl）
+        if conv_items:
+            fetch_budget = 10
+            for idx, (cid, mtime, title) in enumerate(conv_items):
+                c = cache.get(cid)
+                tr_info = tr_stats.get(cid)
+                if tr_info is None:
+                    tr_info = _ag_find_transcript(cid)
+                st_tr = tr_info[1] if tr_info else None
+                if c:
+                    if c.get("source") == "transcript":
+                        need_bdm = len(c.get("byday") or {}) > 1 and "byday_models" not in c
+                        if st_tr:
+                            if [st_tr.st_size, int(st_tr.st_mtime)] == c.get("tr_key") and not need_bdm:
+                                continue
+                        elif c.get("mtime") == mtime and not need_bdm:
+                            continue
+                    elif mtime and c.get("mtime") == mtime:
+                        if not st_tr or st_tr.st_mtime <= _ag_iso_to_epoch(c.get("mtime")) + 60:
+                            continue
 
-    # 窗口过滤：按日聚合的裁剪（支持 since 秒级时间戳精确对齐本地时区自然日）
-    since_date = None
-    if since is not None:
-        try:
-            since_date = datetime.datetime.fromtimestamp(float(since)).strftime("%Y-%m-%d")
-        except Exception:
-            pass
-    elif days:
-        try:
-            since_date = (datetime.datetime.now() - datetime.timedelta(days=int(days))).strftime("%Y-%m-%d")
-        except Exception:
-            pass
+                steps = None
+                if idx < max_conversations and ls_alive and fetch_budget > 0:
+                    try:
+                        steps = _ls_call("GetCascadeTrajectorySteps", {"cascadeId": cid},
+                                         timeout=15).get("steps", [])
+                    except urllib.error.HTTPError as e:
+                        if e.code in (401, 403):
+                            ls_alive = False
+                    except Exception:
+                        pass
 
-    tot = {"sessions": 0, "requests": 0, "input": 0, "output": 0, "cache_read": 0}
-    byday_all = {}
-    models_all = {}
-    # 逐会话汇总
-    for cid, c in cache.items():
-        if str(cid).startswith("_") or not isinstance(c, dict):
-            continue
-        byday = c.get("byday") or {}
-        tot_calls = c.get("calls") or 1
-        if since_date:
-            active_in_window = False
-            session_req = session_inp = session_out = session_cr = 0
-            for d, v in byday.items():
-                if d >= since_date:
-                    active_in_window = True
-                    session_req += v[0]
-                    session_inp += v[1]
-                    session_out += v[2]
-                    session_cr += v[3]
+                if steps is not None:
+                    calls = 0
+                    inp = out = cache_r = 0
+                    byday = {}
+                    byday_models = {}
+                    models = {}
+                    for st in steps:
+                        md = st.get("metadata") or {}
+                        mu = md.get("modelUsage")
+                        if not mu:
+                            continue
+                        calls += 1
+                        i = int(mu.get("inputTokens") or 0)
+                        o = int(mu.get("outputTokens") or 0)
+                        cr = int(mu.get("cacheReadTokens") or 0)
+                        inp += i
+                        out += o
+                        cache_r += cr
+                        day = _ag_local_day(md.get("createdAt") or "")
+                        if day:
+                            b = byday.setdefault(day, [0, 0, 0, 0])
+                            b[0] += 1
+                            b[1] += i
+                            b[2] += o
+                            b[3] += cr
+                        gm = md.get("generatorModel")
+                        name = gm if isinstance(gm, str) else mu.get("model") or "(unknown)"
+                        m_entry = models.setdefault(name, [0, 0, 0, 0])
+                        m_entry[0] += 1
+                        m_entry[1] += i
+                        m_entry[2] += o
+                        m_entry[3] += cr
+                        if day:
+                            dm = byday_models.setdefault(day, {}).setdefault(name, [0, 0, 0, 0])
+                            dm[0] += 1
+                            dm[1] += i
+                            dm[2] += o
+                            dm[3] += cr
+
+                    if calls > 0:
+                        cache[cid] = {
+                            "mtime": mtime, "summary": (title or ""),
+                            "steps": len(steps), "calls": calls,
+                            "input": inp, "output": out, "cache_read": cache_r,
+                            "byday": byday, "byday_models": byday_models, "models": models,
+                        }
+                        changed = True
+                        fetch_budget -= 1
+                        continue
+
+                fb_model = ""
+                if c and isinstance(c.get("models"), dict) and c["models"]:
+                    def _fb_w(m):
+                        v = c["models"].get(m)
+                        return v[0] if isinstance(v, (list, tuple)) else (v or 0)
+                    fb_model = max(c["models"], key=_fb_w)
+                agg = _ag_agg_from_transcript(cid, mtime, title, fallback_model=fb_model)
+                if agg and agg.get("calls", 0) > 0:
+                    cache[cid] = agg
+                    changed = True
+
+        if changed:
+            _ag_save_cache(cache)
+
+        if not cache:
+            return {"name": "Antigravity", "available": False,
+                    "reason": "未找到任何 Antigravity 会话数据（LS 离线且无本地缓存）"}
+
+        # 窗口过滤：按日聚合的裁剪（支持 since 秒级时间戳精确对齐本地时区自然日）
+        since_date = None
+        if since is not None:
+            try:
+                since_date = datetime.datetime.fromtimestamp(float(since)).strftime("%Y-%m-%d")
+            except Exception:
+                pass
+        elif days:
+            try:
+                since_date = (datetime.datetime.now() - datetime.timedelta(days=int(days))).strftime("%Y-%m-%d")
+            except Exception:
+                pass
+
+        tot = {"sessions": 0, "requests": 0, "input": 0, "output": 0, "cache_read": 0}
+        byday_all = {}
+        models_all = {}
+        # 逐会话汇总
+        for cid, c in cache.items():
+            if str(cid).startswith("_") or not isinstance(c, dict):
+                continue
+            byday = c.get("byday") or {}
+            tot_calls = c.get("calls") or 1
+            if since_date:
+                active_in_window = False
+                session_req = session_inp = session_out = session_cr = 0
+                for d, v in byday.items():
+                    if d >= since_date:
+                        active_in_window = True
+                        session_req += v[0]
+                        session_inp += v[1]
+                        session_out += v[2]
+                        session_cr += v[3]
+                        b = byday_all.setdefault(d, [0, 0, 0, 0])
+                        for k in range(4):
+                            b[k] += v[k]
+                if not active_in_window or session_req == 0:
+                    continue
+                ratio = session_req / tot_calls if tot_calls else 0.0
+                tot["sessions"] += 1
+                tot["requests"] += session_req
+                tot["input"] += session_inp
+                tot["output"] += session_out
+                tot["cache_read"] += session_cr
+            else:
+                ratio = 1.0
+                tot["sessions"] += 1
+                tot["requests"] += c.get("calls", 0)
+                tot["input"] += c.get("input", 0)
+                tot["output"] += c.get("output", 0)
+                tot["cache_read"] += c.get("cache_read", 0)
+                for d, v in byday.items():
                     b = byday_all.setdefault(d, [0, 0, 0, 0])
                     for k in range(4):
                         b[k] += v[k]
-            if not active_in_window or session_req == 0:
-                continue
-            ratio = session_req / tot_calls if tot_calls else 0.0
-            tot["sessions"] += 1
-            tot["requests"] += session_req
-            tot["input"] += session_inp
-            tot["output"] += session_out
-            tot["cache_read"] += session_cr
-        else:
-            ratio = 1.0
-            tot["sessions"] += 1
-            tot["requests"] += c.get("calls", 0)
-            tot["input"] += c.get("input", 0)
-            tot["output"] += c.get("output", 0)
-            tot["cache_read"] += c.get("cache_read", 0)
-            for d, v in byday.items():
-                b = byday_all.setdefault(d, [0, 0, 0, 0])
-                for k in range(4):
-                    b[k] += v[k]
 
-        # 模型维度：兼容历史 int 计数与新 [calls, inp, outp, cr]，并按时间窗比例核算
-        for m, val in (c.get("models") or {}).items():
-            mapped_m = _resolve_ag_model(m)
-            if isinstance(val, (list, tuple)) and len(val) >= 4:
-                m_calls, m_inp, m_out, m_cr = val[0], val[1], val[2], val[3]
-            elif isinstance(val, (int, float)):
-                m_ratio = (val / tot_calls) if tot_calls else 0.0
-                m_calls = int(val)
-                m_inp = int(c.get("input", 0) * m_ratio)
-                m_out = int(c.get("output", 0) * m_ratio)
-                m_cr = int(c.get("cache_read", 0) * m_ratio)
+            # 模型维度：有限时间窗优先精确按日模型明细（byday_models），历史缓存回落按请求比例折算
+            byday_models = c.get("byday_models")
+            if since_date and isinstance(byday_models, dict):
+                for d, dm in byday_models.items():
+                    if d < since_date or not isinstance(dm, dict):
+                        continue
+                    for m, val in dm.items():
+                        if not isinstance(val, (list, tuple)) or len(val) < 4:
+                            continue
+                        mapped_m = _resolve_ag_model(m)
+                        entry = models_all.setdefault(mapped_m, [0, 0, 0, 0])
+                        entry[0] += int(val[0])
+                        entry[1] += int(val[1])
+                        entry[2] += int(val[2])
+                        entry[3] += int(val[3])
             else:
-                continue
+                for m, val in (c.get("models") or {}).items():
+                    mapped_m = _resolve_ag_model(m)
+                    if isinstance(val, (list, tuple)) and len(val) >= 4:
+                        m_calls, m_inp, m_out, m_cr = val[0], val[1], val[2], val[3]
+                    elif isinstance(val, (int, float)):
+                        m_ratio = (val / tot_calls) if tot_calls else 0.0
+                        m_calls = int(val)
+                        m_inp = int(c.get("input", 0) * m_ratio)
+                        m_out = int(c.get("output", 0) * m_ratio)
+                        m_cr = int(c.get("cache_read", 0) * m_ratio)
+                    else:
+                        continue
 
-            entry = models_all.setdefault(mapped_m, [0, 0, 0, 0])
-            entry[0] += int(m_calls * ratio)
-            entry[1] += int(m_inp * ratio)
-            entry[2] += int(m_out * ratio)
-            entry[3] += int(m_cr * ratio)
+                    entry = models_all.setdefault(mapped_m, [0, 0, 0, 0])
+                    entry[0] += int(m_calls * ratio)
+                    entry[1] += int(m_inp * ratio)
+                    entry[2] += int(m_out * ratio)
+                    entry[3] += int(m_cr * ratio)
 
     denom = tot["input"] + tot["cache_read"]
     # 2026-10-14 口径修正：总量含缓存读取，与其余来源（total=纯input+output+cache）
