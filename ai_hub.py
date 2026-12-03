@@ -11,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 
+import ai_code_rankings
 import ai_media_rankings
 
 # onefile exe 里 __file__ 指向 _MEIPASS 临时解压目录，缓存读写必须落
@@ -346,6 +347,8 @@ def load_ai_rankings(category="overall"):
                   for key, value in live.items() if key.startswith("arena__")],
         "livebench": [{"id": key, "name": value.get("subnav_name") or value.get("name") or key}
                       for key, value in live.items() if key.startswith("livebench__")],
+        "vals": [dict(opt) for opt in ai_code_rankings.VALS_CATEGORY_OPTIONS],
+        "seal": [dict(opt) for opt in ai_code_rankings.SEAL_CATEGORY_OPTIONS],
         "media": _media_options(),
     }
     if category == "arena":
@@ -354,6 +357,10 @@ def load_ai_rankings(category="overall"):
                     else "arena__text__overall")
     elif category == "livebench":
         category = "livebench__overall"
+    elif category == "vals":
+        category = ai_code_rankings.VALS_DEFAULT_BOARD
+    elif category == "seal":
+        category = ai_code_rankings.SEAL_DEFAULT_BOARD
     # 媒体主入口先落到默认细分榜；多模态再落到 Arena 视觉 / 文档缓存
     if category in MEDIA_PARENT_ALIASES:
         category = MEDIA_PARENT_ALIASES[category]
@@ -410,6 +417,15 @@ def load_ai_rankings(category="overall"):
             "capability_dimensions": _capability_dimensions(),
             "source_categories": source_categories,
         }
+    if (category == "livecodebench" or category.startswith(("vals__", "seal__"))) and (
+            not isinstance(live.get(category), dict) or not live[category].get("items")):
+        return {
+            "status": "ok", "category": category, "data": None,
+            "error": "所选代码 / 聚合榜单尚未抓取，请点「刷新数据」重试",
+            "available_categories": _rank_categories(),
+            "capability_dimensions": _capability_dimensions(),
+            "source_categories": source_categories,
+        }
     if category.startswith(("video__", "image__", "audio__")) and (
             not isinstance(live.get(category), dict) or not live[category].get("items")):
         # 媒体榜没抓到时必须显式报错：掉进下面的兜底会静默换成开源热度总榜，
@@ -446,6 +462,9 @@ def _rank_categories():
         {"id": "aa_cyber", "name": "AA 网络安全榜", "icon": "shield"},
         {"id": "arena", "name": "LMArena 偏好榜", "icon": "users"},
         {"id": "livebench", "name": "LiveBench 基准榜", "icon": "chart-line"},
+        {"id": "livecodebench", "name": "LiveCodeBench 代码榜", "icon": "code"},
+        {"id": "vals", "name": "Vals 垂直与聚合榜", "icon": "briefcase"},
+        {"id": "seal", "name": "Scale SEAL 权威榜", "icon": "shield-check"},
         {"id": "video", "name": "视频生成榜", "icon": "video"},
         {"id": "audio", "name": "音频模型榜", "icon": "mic"},
         {"id": "image", "name": "生图模型榜", "icon": "image"},
@@ -491,7 +510,7 @@ def _load_rankings_cache():
 # ================================================== 3. 模型对比目录
 def load_ai_models(q="", limit=300, source="aa", board="text"):
     """按数据库读取模型对比目录；旧版单目录缓存继续视为 AA 来源。"""
-    if source not in ("aa", "arena", "livebench"):
+    if source not in ("aa", "arena", "livebench", "vals"):
         return {"status": "error", "error": "未知模型数据源: " + str(source),
                 "total": 0, "updated_at": "", "dimensions": [], "items": []}
     empty_dims = FALLBACK_CAP_DIMS if source == "aa" else []

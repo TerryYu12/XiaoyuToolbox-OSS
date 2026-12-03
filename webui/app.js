@@ -6499,6 +6499,8 @@
   state.aiOpensourceOnly = false;      // 「仅看开源」筛选（只挂在带 license 标注的 aa_index / cap_* 口径）
   state.aiArenaCategory = '';
   state.aiLiveBenchCategory = 'livebench__overall';
+  state.aiValsCategory = 'vals__index';
+  state.aiSealCategory = 'seal__swe_bench_pro';
   state.aiBusyChip = '';               // 正在「抓取最新」的那颗 chip id（抓取期间不许被覆盖）
 
   async function loadAiNews(category = 'all', search = '') {
@@ -6620,6 +6622,8 @@
     if (category === 'capability') category = 'cap_' + (state.aiCapDim || 'frontiercode');
     if (category === 'arena') category = state.aiArenaCategory || 'arena';
     if (category === 'livebench') category = state.aiLiveBenchCategory || 'livebench__overall';
+    if (category === 'vals') category = state.aiValsCategory || 'vals__index';
+    if (category === 'seal') category = state.aiSealCategory || 'seal__swe_bench_pro';
     // 媒体主入口落到「上次看的那个细分榜」；已经不打算混用一个总榜。
     if (state.aiMediaCategories && state.aiMediaCategories[category]) {
       category = state.aiMediaCategories[category];
@@ -6643,7 +6647,8 @@
       const resp = await fetch(`http://127.0.0.1:8790/api/ai/rankings?category=${category}`);
       if (resp.ok) {
         const res = await resp.json();
-        const sourceCategory = /^(arena__|livebench__|video__|image__|audio__|multimodal__)/.test(category);
+        const sourceCategory = category === 'livecodebench'
+          || /^(arena__|livebench__|vals__|seal__|video__|image__|audio__|multimodal__)/.test(category);
         if (sourceCategory && res.category !== category) {
           rankData = null;
           errMsg = '当前后端不支持该榜单，请更新工具箱后重试。';
@@ -6653,6 +6658,8 @@
         }
         if (String(res.category || '').startsWith('arena__')) state.aiArenaCategory = res.category;
         if (String(res.category || '').startsWith('livebench__')) state.aiLiveBenchCategory = res.category;
+        if (String(res.category || '').startsWith('vals__')) state.aiValsCategory = res.category;
+        if (String(res.category || '').startsWith('seal__')) state.aiSealCategory = res.category;
         const resCat = String(res.category || '');
         if (/^(video|image|audio|multimodal)__/.test(resCat) && state.aiMediaCategories) {
           const parent = resCat.split('__')[0];
@@ -6664,6 +6671,10 @@
           id => { state.aiArenaCategory = id; loadAiRankings(id); });
         renderRankingsSourceBar('livebenchCategoryBar', sourceCats.livebench || [], state.aiLiveBenchCategory,
           id => { state.aiLiveBenchCategory = id; loadAiRankings(id); });
+        renderRankingsSourceBar('valsCategoryBar', sourceCats.vals || [], state.aiValsCategory,
+          id => { state.aiValsCategory = id; loadAiRankings(id); });
+        renderRankingsSourceBar('sealCategoryBar', sourceCats.seal || [], state.aiSealCategory,
+          id => { state.aiSealCategory = id; loadAiRankings(id); });
         const mediaCats = sourceCats.media || {};
         Object.keys(MEDIA_BAR_IDS).forEach(parent => {
           const saved = (state.aiMediaCategories && state.aiMediaCategories[parent]) || '';
@@ -6783,8 +6794,9 @@
     // / pricing 字段），按新表头渲染；旧内置快照（source=snapshot）走原四分支。
     // arena / aa_index 两榜（datalearner 口径）快照与 live 字段一致，直接走 live 渲染。
     if (category === 'arena' || category === 'aa_index' || category === 'aa_coding_agent'
-        || category === 'aa_cyber' || category.startsWith('cap_')
+        || category === 'aa_cyber' || category === 'livecodebench' || category.startsWith('cap_')
         || category.startsWith('arena__') || category.startsWith('livebench__')
+        || category.startsWith('vals__') || category.startsWith('seal__')
         || category.startsWith('multimodal__')) {
       renderLiveRankings(category, items);
       return;
@@ -6902,6 +6914,8 @@
     capability: 'capabilityDimBar',
     arena: 'arenaCategoryBar',
     livebench: 'livebenchCategoryBar',
+    vals: 'valsCategoryBar',
+    seal: 'sealCategoryBar',
     video: MEDIA_BAR_IDS.video, audio: MEDIA_BAR_IDS.audio,
     image: MEDIA_BAR_IDS.image, multimodal: MEDIA_BAR_IDS.multimodal
   });
@@ -6912,6 +6926,8 @@
     if (cur.startsWith('cap_')) main = 'capability';
     else if (cur === 'arena' || cur.startsWith('arena__')) main = 'arena';
     else if (cur === 'livebench' || cur.startsWith('livebench__')) main = 'livebench';
+    else if (cur === 'vals' || cur.startsWith('vals__')) main = 'vals';
+    else if (cur === 'seal' || cur.startsWith('seal__')) main = 'seal';
     else if (/^(video|image|audio|multimodal)__/.test(cur)) main = cur.split('__')[0];
     Object.entries(RANK_SUB_BARS()).forEach(([key, id]) => {
       const el = document.getElementById(id);
@@ -6936,7 +6952,62 @@
     let headers = '';
     let rows = '';
 
-    if (category === 'aa_coding_agent') {
+    if (category === 'vals__index') {
+      headers = `
+        <th>排名</th><th>模型</th><th>机构</th>
+        <th class="text-right">经济价值 (%)</th>
+        <th>分项表现</th>
+        <th class="text-right">评测费用</th>
+        <th class="text-right">平均耗时</th>
+      `;
+      rows = items.map(item => `
+        <tr>
+          <td><span class="rank-badge-item ${item.rank <= 3 ? 'rank-' + item.rank : 'rank-other'}">${item.rank}</span></td>
+          <td><strong>${escapeHtml(item.model || '--')}</strong>${badgeHtml(escapeHtml(item.badge || ''))}</td>
+          <td>${escapeHtml(item.org || '--')}</td>
+          <td class="text-right" style="font-family:var(--font-mono); color:var(--accent-primary); font-weight:700;">${item.score}</td>
+          <td style="font-size:12px; color:var(--text-muted);">${escapeHtml(item.breakdown || '--')}</td>
+          <td class="text-right" style="font-family:var(--font-mono);">${escapeHtml(item.cost || '--')}</td>
+          <td class="text-right" style="font-family:var(--font-mono);">${escapeHtml(item.latency || '--')}</td>
+        </tr>
+      `).join('');
+    } else if (category === 'livecodebench' || category.startsWith('vals__')) {
+      headers = `
+        <th>排名</th><th>模型</th><th>机构</th>
+        <th class="text-right">通过率 / 得分 (%)</th>
+        <th class="text-right">标准误</th>
+        <th class="text-right">单题成本</th>
+        <th class="text-right">平均耗时</th>
+      `;
+      rows = items.map(item => `
+        <tr>
+          <td><span class="rank-badge-item ${item.rank <= 3 ? 'rank-' + item.rank : 'rank-other'}">${item.rank}</span></td>
+          <td><strong>${escapeHtml(item.model || '--')}</strong>${badgeHtml(escapeHtml(item.badge || ''))}</td>
+          <td>${escapeHtml(item.org || '--')}</td>
+          <td class="text-right" style="font-family:var(--font-mono); color:var(--accent-primary); font-weight:700;">${item.score}</td>
+          <td class="text-right" style="font-family:var(--font-mono);">${escapeHtml(item.ci || '--')}</td>
+          <td class="text-right" style="font-family:var(--font-mono);">${escapeHtml(item.cost || '--')}</td>
+          <td class="text-right" style="font-family:var(--font-mono);">${escapeHtml(item.latency || '--')}</td>
+        </tr>
+      `).join('');
+    } else if (category.startsWith('seal__')) {
+      headers = `
+        <th>排名</th><th>模型</th><th>机构</th>
+        <th class="text-right">得分 (%)</th>
+        <th class="text-right">置信区间</th>
+        <th class="text-right">评测日期</th>
+      `;
+      rows = items.map(item => `
+        <tr>
+          <td><span class="rank-badge-item ${item.rank <= 3 ? 'rank-' + item.rank : 'rank-other'}">${item.rank}</span></td>
+          <td><strong>${escapeHtml(item.model || '--')}</strong>${badgeHtml(escapeHtml(item.badge || ''))}</td>
+          <td>${escapeHtml(item.org || '--')}</td>
+          <td class="text-right" style="font-family:var(--font-mono); color:var(--accent-primary); font-weight:700;">${item.score}</td>
+          <td class="text-right" style="font-family:var(--font-mono);">${escapeHtml(item.ci || '--')}</td>
+          <td class="text-right" style="font-family:var(--font-mono);">${escapeHtml(item.published_at || '--')}</td>
+        </tr>
+      `).join('');
+    } else if (category === 'aa_coding_agent') {
       headers = `
         <th>排名</th><th>Agent / 模型</th><th>机构</th>
         <th class="text-right">综合得分 (%)</th>
@@ -7210,7 +7281,9 @@
             : (MEDIA_BAR_IDS[rk] && state.aiMediaCategories && state.aiMediaCategories[rk])
               ? state.aiMediaCategories[rk]
               : rk === 'arena' ? (state.aiArenaCategory || 'arena')
-              : rk === 'livebench' ? state.aiLiveBenchCategory : rk
+              : rk === 'livebench' ? state.aiLiveBenchCategory
+              : rk === 'vals' ? state.aiValsCategory
+              : rk === 'seal' ? state.aiSealCategory : rk
         );
         if (rk === 'capability') {
           // 能力榜二级条只在能力榜下展开；默认停在用户上次看的维度
@@ -7219,7 +7292,9 @@
           loadAiRankings((state.aiMediaCategories && state.aiMediaCategories[rk]) || rk);
         } else {
           loadAiRankings(rk === 'arena' ? (state.aiArenaCategory || 'arena')
-            : rk === 'livebench' ? state.aiLiveBenchCategory : rk);
+            : rk === 'livebench' ? state.aiLiveBenchCategory
+            : rk === 'vals' ? state.aiValsCategory
+            : rk === 'seal' ? state.aiSealCategory : rk);
         }
       });
     });
@@ -7894,7 +7969,7 @@
   ];
 
   function getCompareDims() {
-    if (state.compareSource === 'arena' || state.compareSource === 'livebench') {
+    if (state.compareSource === 'arena' || state.compareSource === 'livebench' || state.compareSource === 'vals') {
       return (state.modelDims && state.modelDims.length) ? state.modelDims : [];
     }
     return AA_CORE_DIMS;
@@ -7958,14 +8033,21 @@
   async function ensureExternalRankings() {
     if (state.externalRankings || state._extRankLoading) return state.externalRankings;
     state._extRankLoading = true;
-    const rankings = { coding: {}, math: {}, writing: {}, overall: {}, cyber: {}, livebench: {} };
+    const rankings = {
+      coding: {}, math: {}, writing: {}, overall: {}, cyber: {}, livebench: {},
+      livecodebench: {}, swebench: {}, seal_swe: {}, vals_index: {}
+    };
     const cats = [
       { key: 'coding', cat: 'arena__text__coding' },
       { key: 'math', cat: 'arena__text__math' },
       { key: 'writing', cat: 'arena__text__creative_writing' },
       { key: 'overall', cat: 'arena__text__overall' },
       { key: 'cyber', cat: 'aa_cyber' },
-      { key: 'livebench', cat: 'livebench__overall' }
+      { key: 'livebench', cat: 'livebench__overall' },
+      { key: 'livecodebench', cat: 'livecodebench' },
+      { key: 'swebench', cat: 'vals__swebench' },
+      { key: 'seal_swe', cat: 'seal__swe_bench_pro' },
+      { key: 'vals_index', cat: 'vals__index' }
     ];
     try {
       await Promise.all(cats.map(async ({ key, cat }) => {
@@ -8050,6 +8132,38 @@
           text: `LiveBench 总榜 第${lbOver.rank}名`,
           color: 'cyan',
           tip: `LiveBench 客观防污染基准总榜第 ${lbOver.rank} 名 (${lbOver.score} 分)`
+        });
+      }
+      const lcbRank = state.externalRankings.livecodebench && state.externalRankings.livecodebench[cleanKey];
+      if (lcbRank && lcbRank.rank <= 30) {
+        badges.coding.push({
+          text: `LiveCodeBench 第${lcbRank.rank}名`,
+          color: 'cyan',
+          tip: `LiveCodeBench 竞赛编程第 ${lcbRank.rank} 名 (${lcbRank.score}%)`
+        });
+      }
+      const sweRank = state.externalRankings.swebench && state.externalRankings.swebench[cleanKey];
+      if (sweRank && sweRank.rank <= 30) {
+        badges.coding.push({
+          text: `SWE-bench 第${sweRank.rank}名`,
+          color: 'green',
+          tip: `Vals AI SWE-bench Verified 第 ${sweRank.rank} 名 (${sweRank.score}%)`
+        });
+      }
+      const sealSwe = state.externalRankings.seal_swe && state.externalRankings.seal_swe[cleanKey];
+      if (sealSwe && sealSwe.rank <= 20) {
+        badges.coding.push({
+          text: `SEAL SWE-Pro 第${sealSwe.rank}名`,
+          color: 'purple',
+          tip: `Scale SEAL SWE-bench Pro 第 ${sealSwe.rank} 名 (${sealSwe.score}%)`
+        });
+      }
+      const valsIdx = state.externalRankings.vals_index && state.externalRankings.vals_index[cleanKey];
+      if (valsIdx && valsIdx.rank <= 25) {
+        badges.realwork.push({
+          text: `Vals 经济价值 第${valsIdx.rank}名`,
+          color: 'gold',
+          tip: `Vals Index 经济价值聚合榜第 ${valsIdx.rank} 名 (${valsIdx.score}%)`
         });
       }
     }
@@ -8257,7 +8371,8 @@
       : '';
 
     const sourceName = state.compareSource === 'arena' ? 'LMArena'
-      : state.compareSource === 'livebench' ? 'LiveBench' : 'Artificial Analysis';
+      : state.compareSource === 'livebench' ? 'LiveBench'
+      : state.compareSource === 'vals' ? 'Vals AI' : 'Artificial Analysis';
     host.innerHTML = `
       <div class="radar-head">
         <div class="radar-head-left">
@@ -8420,8 +8535,14 @@
       { label: '开放权重', get: m => (m.open_weights ? '是' : '否'), better: 'none', fmt: String },
       { label: '推理模型', get: m => (m.reasoning ? '是' : '否'), better: 'none', fmt: String },
     ];
+    const VALS_METRICS = [
+      { label: 'Vals 综合均分', get: m => m.overall, better: 'max', fmt: v => v + '%' },
+      { label: '评测费用', get: m => m.cost, better: 'min', fmt: fmtPrice },
+      { label: '平均耗时', get: m => m.latency, better: 'min', fmt: fmtSec },
+    ];
     const METRICS = state.compareSource === 'arena' ? ARENA_METRICS
-      : state.compareSource === 'livebench' ? LIVEBENCH_METRICS : AA_METRICS;
+      : state.compareSource === 'livebench' ? LIVEBENCH_METRICS
+      : state.compareSource === 'vals' ? VALS_METRICS : AA_METRICS;
     METRICS.forEach(spec => {
       const vals = sel.map(spec.get);
       if (addChartItem(spec.label, '', '', vals, spec.better, v => String(spec.fmt(v)))) return;
@@ -8650,7 +8771,7 @@
     if (!initAntigravityPage._done) {
       initAntigravityPage._done = true;
       const btnRefresh = document.getElementById('btnAgRefresh');
-      if (btnRefresh) btnRefresh.addEventListener('click', () => fetchAntigravityStatus(true));
+      if (btnRefresh) btnRefresh.addEventListener('click', () => fetchAntigravityStatus(false));
 
       const btnRefreshAll = document.getElementById('btnAgRefreshAllQuotas');
       if (btnRefreshAll) btnRefreshAll.addEventListener('click', () => refreshAllAgQuotas());
@@ -9128,8 +9249,11 @@
   let _agSearchFilter = '';
 
   function formatAgResetTime(isoStr, resetEpoch, pct) {
-    if (pct === 100 || (!isoStr && !resetEpoch)) {
+    if (pct === 100) {
       return '<span class="ag-reset-pill ready"><i class="ph ph-check-circle"></i> 100% 满血就绪</span>';
+    }
+    if (pct == null && !isoStr && !resetEpoch) {
+      return '<span class="ag-reset-pill" style="opacity:0.65;"><i class="ph ph-minus-circle"></i> 暂无数据</span>';
     }
     let targetTs = resetEpoch ? resetEpoch * 1000 : (isoStr ? new Date(isoStr).getTime() : 0);
     if (!targetTs || isNaN(targetTs)) {
@@ -9227,8 +9351,12 @@
           if (target) target.quota = quotaData;
           renderAntigravityStatus(_lastAgStatus);
         }
-        if (resEl) resEl.innerHTML = '<span style="color:#10b981;"><i class="ph ph-check-circle"></i> 账号配额已更新</span>';
-        setTimeout(() => { if (resEl) resEl.innerHTML = ''; }, 2500);
+        if (resEl) {
+          resEl.innerHTML = quotaData.ok
+            ? '<span style="color:#10b981;"><i class="ph ph-check-circle"></i> 账号配额已更新</span>'
+            : `<span style="color:#f59e0b;"><i class="ph ph-warning"></i> ${escapeHtml(quotaData.error || '刷新失败')}</span>`;
+        }
+        setTimeout(() => { if (resEl) resEl.innerHTML = ''; }, 3500);
       }
     } catch (e) {
       if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 刷新失败: ${e.message}</span>`;
@@ -9254,7 +9382,18 @@
     }
 
     if (emailEl) emailEl.textContent = hasActiveLogin ? act.email : '未登录';
-    if (authMethodEl) authMethodEl.textContent = act.auth_method === 'consumer' ? 'Google AI Pro' : (act.auth_method || 'Pro');
+    const profiles = data.profiles || [];
+
+    // 活跃账号配额指标更新到顶部控制台卡片
+    const activeQuota = data.active_quota || (profiles.find(p => p.is_active) || {}).quota || {};
+    const actSum = (activeQuota && activeQuota.summary) || {};
+    const actTier = (activeQuota && activeQuota.tier) || actSum.tier || '';
+    if (authMethodEl) {
+      if (actTier.includes('ultra')) authMethodEl.textContent = 'Google AI Ultra';
+      else if (actTier.includes('pro')) authMethodEl.textContent = 'Google AI Pro';
+      else if (actTier.includes('free')) authMethodEl.textContent = 'Free';
+      else authMethodEl.textContent = act.auth_method === 'consumer' ? 'Google AI Pro' : (act.auth_method || 'Pro');
+    }
 
     if (badgeEl) {
       if (hasActiveLogin) {
@@ -9294,12 +9433,6 @@
       }
     }
 
-    const profiles = data.profiles || [];
-
-    // 活跃账号配额指标更新到顶部控制台卡片
-    const activeQuota = data.active_quota || (profiles.find(p => p.is_active) || {}).quota || {};
-    const actSum = (activeQuota && activeQuota.summary) || {};
-
     const act5hPctEl = document.getElementById('agActive5hPct');
     const act5hBarEl = document.getElementById('agActive5hBar');
     const act5hBadgeEl = document.getElementById('agActive5hBadge');
@@ -9331,7 +9464,7 @@
         act5hPctEl.style.color = 'inherit';
         if (act5hBarEl) act5hBarEl.style.width = '0%';
         if (act5hBadgeEl) act5hBadgeEl.innerHTML = '--';
-        if (act5hResetEl) act5hResetEl.textContent = '重置时刻: --';
+        if (act5hResetEl) act5hResetEl.textContent = actTier.includes('free') ? 'Free 账号仅含周限额' : '重置时刻: --';
       }
     }
 
@@ -9370,13 +9503,20 @@
     // 统计号池健康度
     let readyCount = 0;
     let cdCount = 0;
+    let blockedCount = 0;
+    let unknownCount = 0;
     profiles.forEach(p => {
+      if (p.quota && p.quota.blocked) {
+        blockedCount++;
+        return;
+      }
       const q = p.quota && p.quota.summary;
-      if (q && q.gemini_5h_pct != null) {
-        if (q.gemini_5h_pct > 0.1) readyCount++;
+      const effPct = q ? (q.gemini_5h_pct != null ? q.gemini_5h_pct : q.gemini_weekly_pct) : null;
+      if (effPct != null) {
+        if (effPct > 0.1) readyCount++;
         else cdCount++;
       } else {
-        readyCount++;
+        unknownCount++;
       }
     });
 
@@ -9390,21 +9530,25 @@
     if (poolBarEl) {
       const ratio = profiles.length > 0 ? (readyCount / profiles.length) * 100 : 0;
       poolBarEl.style.width = ratio + '%';
-      poolBarEl.style.background = cdCount > 0 ? '#f59e0b' : '#a855f7';
+      poolBarEl.style.background = (cdCount > 0 || blockedCount > 0) ? '#f59e0b' : '#a855f7';
     }
     if (poolDescEl) {
-      if (cdCount > 0) {
+      if (blockedCount > 0) {
+        poolDescEl.innerHTML = `<span style="color:#ef4444;">● ${blockedCount} 个账号 403 熔断冷却中</span>`;
+      } else if (cdCount > 0) {
         poolDescEl.innerHTML = `<span style="color:#f59e0b;">● ${cdCount} 个账号 5h 耗尽等待解禁</span>`;
+      } else if (unknownCount > 0) {
+        poolDescEl.textContent = `${unknownCount} 个备用号未刷新（点击下方刷新配额按需拉取）`;
       } else {
-        poolDescEl.textContent = '全号池 5h 额度充裕就绪';
+        poolDescEl.textContent = '全号池额度充裕就绪';
       }
     }
     if (poolBadge) {
-      poolBadge.textContent = `号池: ${readyCount}/${profiles.length} 可用${cdCount > 0 ? ` (${cdCount} CD)` : ''}`;
-      poolBadge.className = 'hud-badge ' + (cdCount > 0 ? 'warn' : 'online');
+      poolBadge.textContent = `号池: ${readyCount}/${profiles.length} 可用${cdCount > 0 ? ` (${cdCount} CD)` : ''}${blockedCount > 0 ? ` (${blockedCount} 熔断)` : ''}`;
+      poolBadge.className = 'hud-badge ' + ((cdCount > 0 || blockedCount > 0) ? 'warn' : 'online');
     }
     if (quotaBadge) {
-      quotaBadge.textContent = '配额探针直连';
+      quotaBadge.textContent = '低频缓存 · 按需探针';
       quotaBadge.className = 'hud-badge online';
     }
 
@@ -9450,16 +9594,22 @@
           const tp5h = q.tp_5h_pct;
           const tpWk = q.tp_weekly_pct;
 
+          const isBlocked = !!(p.quota && p.quota.blocked);
+          const isNotFetched = !!(p.quota && p.quota.not_fetched);
           const isCooldown = (g5h != null && g5h <= 0.1);
-          const g5hColor = isCooldown ? '#ef4444' : (g5h < 25 ? '#f59e0b' : '#10b981');
+          const g5hColor = g5h == null ? 'var(--tx3, #94a3b8)' : (isCooldown ? '#ef4444' : (g5h < 25 ? '#f59e0b' : '#10b981'));
 
           let statusBadge = '';
           if (isAct) {
             statusBadge = '<span class="ag-badge active"><i class="ph ph-check-circle"></i> 当前在用</span>';
+          } else if (isBlocked) {
+            statusBadge = '<span class="ag-badge cooldown"><i class="ph ph-prohibit"></i> 403 熔断</span>';
           } else if (isCooldown) {
             statusBadge = '<span class="ag-badge cooldown"><i class="ph ph-hourglass-medium"></i> 5h CD中</span>';
           } else if (g5h != null && g5h >= 95) {
             statusBadge = '<span class="ag-badge ready"><i class="ph ph-lightning"></i> 满血就绪</span>';
+          } else if (isNotFetched) {
+            statusBadge = '<span class="ag-badge standby"><i class="ph ph-clock"></i> 待刷新</span>';
           } else {
             statusBadge = '<span class="ag-badge standby">备用</span>';
           }
@@ -9468,8 +9618,14 @@
             ? '<span class="ag-badge token-rt" title="已具备 1// 长期刷新令牌"><i class="ph ph-arrows-clockwise"></i> 1// RT</span>'
             : '<span class="ag-badge token-warn" title="无刷新令牌，仅短期会话"><i class="ph ph-warning"></i> 无 RT</span>';
 
-          const resetPill5h = formatAgResetTime(q.gemini_5h_reset, q.gemini_5h_reset_epoch, g5h);
-          const resetPillWk = formatAgResetTime(q.gemini_weekly_reset, q.gemini_weekly_reset_epoch, gWk);
+          const resetPill5h = isBlocked
+            ? `<span class="ag-reset-pill cooldown" title="${escapeHtml(p.quota.error || '')}"><i class="ph ph-prohibit"></i> 403 熔断冷却中</span>`
+            : (isNotFetched && g5h == null
+              ? '<span class="ag-reset-pill" style="opacity:0.65;"><i class="ph ph-hand-tap"></i> 点刷新按钮按需查询</span>'
+              : formatAgResetTime(q.gemini_5h_reset, q.gemini_5h_reset_epoch, g5h));
+          const resetPillWk = isNotFetched && gWk == null
+            ? '<span class="ag-reset-pill" style="opacity:0.65;"><i class="ph ph-minus-circle"></i> 待手动刷新</span>'
+            : formatAgResetTime(q.gemini_weekly_reset, q.gemini_weekly_reset_epoch, gWk);
 
           const updateTimeStr = (p.quota && p.quota.updated_at_local) || '--:--';
 
@@ -9567,12 +9723,15 @@
           const tp5h = q.tp_5h_pct;
           const tpWk = q.tp_weekly_pct;
 
+          const isBlocked = !!(p.quota && p.quota.blocked);
           const isCooldown = (g5h != null && g5h <= 0.1);
-          const g5hColor = isCooldown ? '#ef4444' : (g5h < 25 ? '#f59e0b' : '#10b981');
+          const g5hColor = g5h == null ? 'var(--tx3, #94a3b8)' : (isCooldown ? '#ef4444' : (g5h < 25 ? '#f59e0b' : '#10b981'));
 
           const statusBadge = isAct
             ? '<span class="ag-badge active"><i class="ph ph-check-circle"></i> 在用</span>'
-            : (isCooldown ? '<span class="ag-badge cooldown"><i class="ph ph-hourglass-medium"></i> CD中</span>' : '<span class="ag-badge standby">备用</span>');
+            : (isBlocked
+              ? '<span class="ag-badge cooldown"><i class="ph ph-prohibit"></i> 403 熔断</span>'
+              : (isCooldown ? '<span class="ag-badge cooldown"><i class="ph ph-hourglass-medium"></i> CD中</span>' : '<span class="ag-badge standby">备用</span>'));
 
           let expText = '--';
           if (info.has_refresh) {
@@ -9698,7 +9857,7 @@
       const ret = await resp.json();
       if (ret.ok) {
         if (resEl) resEl.innerHTML = `<span style="color:#10b981;"><i class="ph ph-check-circle"></i> ${ret.message}</span>`;
-        fetchAntigravityStatus(true);
+        fetchAntigravityStatus(false);
       } else {
         if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 切换失败: ${ret.error || '未知错误'}</span>`;
       }

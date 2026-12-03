@@ -17,9 +17,15 @@ class TestAntigravitySwitcher(unittest.TestCase):
         self.tmp_path = Path(self.test_dir.name)
         self.mock_accounts_file = self.tmp_path / "antigravity_accounts.json"
 
+        antigravity_switcher._AG_QUOTA_CACHE.clear()
+        antigravity_switcher._AG_403_BREAKER.clear()
+        antigravity_switcher._AG_DISK_CACHE_LOADED = False
+
         self.patchers = [
             patch.object(antigravity_switcher, "ANTIGRAVITY_ACCOUNTS_FILE", self.mock_accounts_file),
             patch.object(antigravity_switcher, "LEGACY_PROFILES_DIR", self.tmp_path / "legacy_profiles"),
+            patch.object(antigravity_switcher, "read_raw_credential", return_value=None),
+            patch.object(antigravity_switcher, "get_process_status", return_value={"isRunning": False, "count": 0}),
         ]
         for p in self.patchers:
             p.start()
@@ -27,6 +33,9 @@ class TestAntigravitySwitcher(unittest.TestCase):
     def tearDown(self):
         for p in self.patchers:
             p.stop()
+        antigravity_switcher._AG_QUOTA_CACHE.clear()
+        antigravity_switcher._AG_403_BREAKER.clear()
+        antigravity_switcher._AG_DISK_CACHE_LOADED = False
         self.test_dir.cleanup()
 
     def test_parse_cred_info_valid(self):
@@ -272,6 +281,98 @@ class TestAntigravitySwitcher(unittest.TestCase):
         self.assertTrue(quota_res["ok"])
         self.assertEqual(quota_res["id"], "pq-1")
         self.assertEqual(quota_res["summary"]["gemini_5h_pct"], 90.0)
+
+    def test_parse_quota_summary_models_fallback(self):
+        from datetime import datetime, timezone, timedelta
+        now = datetime.now(timezone.utc)
+        reset_5h = (now + timedelta(hours=4, minutes=30)).isoformat().replace("+00:00", "Z")
+        reset_7d = (now + timedelta(days=6, hours=20)).isoformat().replace("+00:00", "Z")
+
+        # Pro 账号：groups 只有 3p，Gemini 从 models 兜底
+        raw_pro = {
+            "tier_id": "g1-pro-tier",
+            "groups": [
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+                        {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.5, "resetTime": reset_7d},
+                    ],
+                }
+            ],
+            "models": {
+                "tab_flash_lite_preview": {"remainingFraction": 1.0},
+                "gemini-4-hydrogen-sonar": {"quotaInfo": {"remainingFraction": 0.936, "resetTime": reset_5h}},
+                "gemini-3-flash": {"quotaInfo": {"remainingFraction": 0.936, "resetTime": reset_5h}},
+            },
+        }
+        res_pro = antigravity_switcher.parse_quota_summary(raw_pro)
+        self.assertEqual(res_pro["tier"], "g1-pro-tier")
+        self.assertEqual(res_pro["gemini_5h_pct"], 93.6)
+        self.assertIsNone(res_pro["gemini_weekly_pct"])
+        self.assertEqual(res_pro["tp_5h_pct"], 100.0)
+        self.assertEqual(res_pro["tp_weekly_pct"], 50.0)
+
+        # Free 账号：models 的 7 天重置归入 gemini_weekly_pct
+        raw_free = {
+            "tier_id": "free-tier",
+            "groups": [],
+            "models": {
+                "gemini-3-flash": {"quotaInfo": {"remainingFraction": 0.88, "resetTime": reset_7d}},
+            },
+        }
+        res_free = antigravity_switcher.parse_quota_summary(raw_free)
+        self.assertIsNone(res_free["gemini_5h_pct"])
+        self.assertEqual(res_free["gemini_weekly_pct"], 88.0)
+
+    @patch("antigravity_switcher.exchange_rt_for_tokens")
+    @patch("antigravity_switcher._fetch_remote_quota_for_token")
+    def test_403_breaker_stops_retries_and_rt_refresh(self, mock_fetch, mock_exchange):
+        mock_fetch.return_value = {"_error_code": 403, "_error_msg": "TOS_VIOLATION"}
+        cred = {
+            "token": {
+                "access_token": "valid_token_xyz_123",
+                "refresh_token": "1//rt_xyz",
+                "expiry": "2030-01-01T00:00:00Z",
+            },
+            "id_token_email": "blocked@gmail.com",
+        }
+        antigravity_switcher.add_or_update_profile("熔断号", cred, profile_id="p-403")
+        r1 = antigravity_switcher.get_antigravity_quota("p-403", force=True)
+        self.assertFalse(r1["ok"])
+        self.assertTrue(r1.get("blocked"))
+        mock_exchange.assert_not_called()
+        self.assertEqual(mock_fetch.call_count, 1)
+
+        # 熔断期间即使 force=True 也不再请求上游
+        r2 = antigravity_switcher.get_antigravity_quota("p-403", force=True)
+        self.assertFalse(r2["ok"])
+        self.assertTrue(r2.get("blocked"))
+        self.assertEqual(mock_fetch.call_count, 1)
+
+    @patch("antigravity_switcher._fetch_remote_quota_for_token")
+    def test_standby_accounts_not_queried_without_force(self, mock_fetch):
+        mock_fetch.return_value = {
+            "tier_id": "g1-pro-tier",
+            "groups": [],
+            "models": {"gemini-3-flash": {"quotaInfo": {"remainingFraction": 1.0}}},
+        }
+        c1 = {"token": {"access_token": "valid_active_111", "expiry": "2030-01-01T00:00:00Z"}, "id_token_email": "a1@gmail.com"}
+        c2 = {"token": {"access_token": "valid_standby_222", "expiry": "2030-01-01T00:00:00Z"}, "id_token_email": "a2@gmail.com"}
+        antigravity_switcher.add_or_update_profile("活跃号", c1, profile_id="p-act")
+        antigravity_switcher.add_or_update_profile("备用号", c2, profile_id="p-std")
+
+        res = antigravity_switcher.get_all_antigravity_quotas(force=False, active_id="p-act")
+        self.assertTrue(res["quotas"]["p-act"]["ok"])
+        self.assertFalse(res["quotas"]["p-std"]["ok"])
+        self.assertTrue(res["quotas"]["p-std"].get("not_fetched"))
+        self.assertEqual(mock_fetch.call_count, 1)
+
+        # 手动 force=True 时串行补查全部账号
+        res_force = antigravity_switcher.get_all_antigravity_quotas(force=True, active_id="p-act")
+        self.assertTrue(res_force["quotas"]["p-act"]["ok"])
+        self.assertTrue(res_force["quotas"]["p-std"]["ok"])
+        self.assertEqual(mock_fetch.call_count, 3)
 
 
 if __name__ == "__main__":

@@ -187,6 +187,8 @@ class MediaIntegrationTests(unittest.TestCase):
                                   side_effect=RuntimeError("arena down")), \
                 mock.patch.object(self.fetcher, "_fetch_livebench_source",
                                   side_effect=RuntimeError("lb down")), \
+                mock.patch.object(self.fetcher, "_fetch_code_rankings",
+                                  return_value=({}, None, {})), \
                 mock.patch.object(self.fetcher, "_fetch_media_rankings",
                                   return_value=(media, {"image__editing": "boom"})):
             rankings, catalogs, errors = self.fetcher.fetch_rankings(None)

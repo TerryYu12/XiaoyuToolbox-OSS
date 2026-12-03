@@ -91,7 +91,7 @@ a = Analysis(
         'winrt._winrt_windows_foundation',
         'ocr', 'popup', 'selection', 'tray_icon',
         'translate_backend', 'stats_server', 'stats_api',
-        'ai_hub', 'ai_media_rankings',
+        'ai_hub', 'ai_media_rankings', 'ai_code_rankings', 'hf_parquet',
         'codex_switcher',       # OpenAI 专区（开源保留的 Agent 模块）
         'codex_rollout_index',  # Codex rollout 文件共享索引
         'agent_monitor',        # Agent 实时监控多引擎只读聚合

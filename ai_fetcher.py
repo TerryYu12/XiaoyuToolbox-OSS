@@ -27,7 +27,9 @@ from pathlib import Path
 from urllib import request as urlreq
 from urllib.parse import urlencode, urlparse
 
+import ai_code_rankings
 import ai_media_rankings
+import hf_parquet
 
 # onefile exe 里 __file__ 指向 _MEIPASS 临时解压目录，缓存读写必须落
 # exe 同目录（否则每日新闻重启即丢，2026-09-19 实测踩坑）
@@ -1056,9 +1058,13 @@ ARENA_CONFIG_LABELS = {
     "video_edit": "视频编辑",
     "agent": "Agent",
     "agent_bash_recovery_steps": "Agent · Bash 恢复",
+    "agent_bash_reliability": "Agent · Bash 可靠性",
+    "agent_capability": "Agent · 综合能力",
     "agent_praise_complaint": "Agent · 用户反馈",
     "agent_steerability": "Agent · 可控性",
+    "agent_task_outcome": "Agent · 任务达成",
     "agent_task_outcome_explicit": "Agent · 任务完成",
+    "agent_tool_efficiency": "Agent · 工具效率",
     "agent_tool_hallucination": "Agent · 工具幻觉",
 }
 
@@ -1074,69 +1080,123 @@ ARENA_CATEGORY_LABELS = {
 }
 
 
-def _fetch_arena_dataset_rows():
-    """从 Arena 官方 Hugging Face 数据集读取所有 latest 配置，不拉 full 历史集。"""
-    split_url = ARENA_DATASET_API + "/splits?" + urlencode({"dataset": ARENA_DATASET})
-    split_data = _dataset_api_json(split_url)
-    configs = sorted({s.get("config") for s in split_data.get("splits", [])
-                      if s.get("split") == "latest" and s.get("config")},
-                     key=lambda c: (c != "text", c != "vision", c))
+def _arena_score(row):
+    for field in ("rating", "score", "index_score"):
+        value = row.get(field)
+        if isinstance(value, (int, float)):
+            return value
+    return None
+
+
+def _filter_arena_rows(raw_rows):
+    """过滤并按 (model_name, category) 去重 Arena 行。"""
+    deduped = []
+    seen = set()
+    for row in raw_rows or ():
+        if not isinstance(row, dict):
+            continue
+        model = str(row.get("model_name") or "").strip()
+        category = str(row.get("category") or "overall").strip()
+        score = _arena_score(row)
+        if not (model and isinstance(score, (int, float))
+                and math.isfinite(float(score))):
+            continue
+        key = (model, category)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(row)
+    return deduped
+
+
+def _discover_arena_configs():
+    """发现 Arena 数据集配置列表：优先 HF 仓库目录树，失败回退 datasets-server。"""
+    configs = []
+    try:
+        tree_url = f"https://huggingface.co/api/datasets/{ARENA_DATASET}/tree/main"
+        entries = json.loads(_http_get(tree_url, timeout=15).decode("utf-8", "replace"))
+        if isinstance(entries, list):
+            configs = [e.get("path") for e in entries
+                       if isinstance(e, dict) and e.get("type") == "directory" and e.get("path")]
+    except Exception as e:
+        print(f"[ai_fetcher] Arena HF 目录树发现失败，回退 splits API: {e}", flush=True)
+    if not configs:
+        split_url = ARENA_DATASET_API + "/splits?" + urlencode({"dataset": ARENA_DATASET})
+        split_data = _dataset_api_json(split_url)
+        configs = list({s.get("config") for s in split_data.get("splits", [])
+                        if s.get("split") == "latest" and s.get("config")})
+    configs = sorted(set(configs), key=lambda c: (c != "text", c != "vision", c != "webdev", c != "agent", c))
     if not configs:
         raise RuntimeError("Arena 数据集没有可用的 latest 配置")
+    return configs
+
+
+def _fetch_arena_config_parquet(config):
+    """直读 HF latest-00000-of-00001.parquet 分片，绕开 datasets-server 503/限流。"""
+    url = (f"https://huggingface.co/datasets/{ARENA_DATASET}"
+           f"/resolve/main/{config}/latest-00000-of-00001.parquet")
+    last_err = None
+    for attempt in range(3):
+        try:
+            raw = _http_get(url, timeout=25)
+            return _filter_arena_rows(hf_parquet.read_parquet(raw))
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                time.sleep(1 + attempt)
+    raise last_err
+
+
+def _fetch_arena_config_api(config):
+    """datasets-server 分页回退路径。"""
+    rows, offset, total = [], 0, None
+    while total is None or offset < total:
+        params = {"dataset": ARENA_DATASET, "config": config,
+                  "split": "latest", "offset": offset, "length": 100}
+        url = ARENA_DATASET_API + "/rows?" + urlencode(params)
+        page = _dataset_api_json(url)
+        total = int(page.get("num_rows_total") or 0)
+        page_rows = page.get("rows") or []
+        for wrapped in page_rows:
+            if isinstance(wrapped, dict) and isinstance(wrapped.get("row"), dict):
+                rows.append(wrapped["row"])
+        if not page_rows or len(page_rows) < 100:
+            break
+        offset += len(page_rows)
+    return _filter_arena_rows(rows)
+
+
+def _fetch_arena_dataset_rows():
+    """从 Arena 官方 Hugging Face 数据集读取所有 latest 配置，优先并发直读 Parquet。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    configs = _discover_arena_configs()
+
+    def _load_one(config):
+        try:
+            return config, _fetch_arena_config_parquet(config), None
+        except Exception as pq_err:
+            try:
+                return config, _fetch_arena_config_api(config), None
+            except Exception as api_err:
+                msg = f"parquet={pq_err}; api={api_err}"
+                print(f"[ai_fetcher] Arena {config} 失败: {msg}", flush=True)
+                return config, [], msg
 
     by_config = {}
     errors = {}
-    for config in configs:
-        rows, offset, total = [], 0, None
-        try:
-            while total is None or offset < total:
-                params = {"dataset": ARENA_DATASET, "config": config,
-                          "split": "latest", "offset": offset, "length": 100}
-                url = ARENA_DATASET_API + "/rows?" + urlencode(params)
-                page = _dataset_api_json(url)
-                total = int(page.get("num_rows_total") or 0)
-                page_rows = page.get("rows") or []
-                for wrapped in page_rows:
-                    row = wrapped.get("row") if isinstance(wrapped, dict) else None
-                    if not isinstance(row, dict):
-                        continue
-                    model = str(row.get("model_name") or "").strip()
-                    category = str(row.get("category") or "overall").strip()
-                    score = row.get("rating")
-                    if score is None:
-                        score = row.get("score")
-                    if (model and isinstance(score, (int, float))
-                            and math.isfinite(float(score))):
-                        rows.append(row)
-                if not page_rows or len(page_rows) < 100:
-                    break
-                offset += len(page_rows)
-        except Exception as e:
-            errors[config] = str(e)
-            print(f"[ai_fetcher] Arena {config} 失败: {e}", flush=True)
-
-        if rows:
-            # 模型可在不同 category 出现，但同一榜内同模型同类别去重保底
-            deduped = []
-            seen = set()
-            for row in rows:
-                key = (row.get("model_name"), row.get("category") or "overall")
-                if key in seen:
-                    continue
-                seen.add(key)
-                deduped.append(row)
-            by_config[config] = deduped
-        elif config not in errors:
-            errors[config] = "latest 分片没有有效模型记录"
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for config, rows, err in pool.map(_load_one, configs):
+            if rows:
+                by_config[config] = rows
+            elif err:
+                errors[config] = err
+            else:
+                errors[config] = "latest 分片没有有效模型记录"
 
     if not by_config:
         raise RuntimeError("Arena latest 数据全部不可用")
     return by_config, errors
-
-
-def _arena_score(row):
-    value = row.get("rating")
-    return value if isinstance(value, (int, float)) else row.get("score")
 
 
 def _arena_metric_label(config):
@@ -1177,9 +1237,9 @@ def _build_arena_source(config_rows, updated_at):
                 low = row.get("rating_lower")
                 high = row.get("rating_upper")
                 if low is None:
-                    low = row.get("score_ci_lower")
+                    low = row.get("score_ci_lower") if row.get("score_ci_lower") is not None else row.get("index_score_ci_lower")
                 if high is None:
-                    high = row.get("score_ci_upper")
+                    high = row.get("score_ci_upper") if row.get("score_ci_upper") is not None else row.get("index_score_ci_upper")
                 ci = None
                 if isinstance(low, (int, float)) and isinstance(high, (int, float)):
                     ci = f"{float(low):.1f}–{float(high):.1f}"
@@ -1676,14 +1736,25 @@ def _fetch_media_rankings():
     return rankings, errors
 
 
+def _fetch_code_rankings(source=None):
+    """抓垂直代码与聚合榜（LiveCodeBench / Vals AI / Scale SEAL）。"""
+    return ai_code_rankings.fetch_code_and_aggregator_rankings(
+        _http_get, _rsc_stream, source=source)
+
+
 def fetch_rankings(source=None):
     """抓所有榜源，或只抓指定数据库及其对应榜单和对比目录。"""
-    allowed = {None, "aa", "arena", "livebench"}
+    allowed = {None, "aa", "arena", "livebench", "vals"}
     if source not in allowed:
         raise ValueError("未知模型数据源: " + str(source))
     if source == "aa":
         rankings, catalog = _fetch_aa_source()
         return rankings, {"aa": catalog}, {}
+
+    if source == "vals":
+        rankings, vals_catalog, errors = _fetch_code_rankings("vals")
+        catalogs = {"vals": vals_catalog} if vals_catalog and vals_catalog.get("models") else {}
+        return rankings, catalogs, errors
 
     if source == "arena":
         updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1753,6 +1824,16 @@ def fetch_rankings(source=None):
     except Exception as e:
         errors["livebench"] = str(e)
         print(f"[ai_fetcher] LiveBench 失败（保留旧缓存）: {e}", flush=True)
+    # 垂直代码与聚合榜（LiveCodeBench / Vals AI / Scale SEAL）
+    try:
+        code_rankings, vals_catalog, code_errors = _fetch_code_rankings(None)
+        rankings.update(code_rankings)
+        if vals_catalog and vals_catalog.get("models"):
+            catalogs["vals"] = vals_catalog
+        errors.update({"code:" + k: v for k, v in (code_errors or {}).items()})
+    except Exception as e:
+        errors["code"] = str(e)
+        print(f"[ai_fetcher] 垂直代码与聚合榜失败（保留旧缓存）: {e}", flush=True)
     # 媒体细分榜只在全量刷新里抓；source 指定单一对比库时不碰它们。
     try:
         media_rankings, media_errors = _fetch_media_rankings()
@@ -2012,7 +2093,7 @@ def _now_str():
 
 def run_refresh_rankings_async(source=None):
     """后台刷新全部榜源或单个数据库；已有任务在跑则不重复启动。"""
-    if source not in (None, "aa", "arena", "livebench"):
+    if source not in (None, "aa", "arena", "livebench", "vals"):
         raise ValueError("未知模型数据源: " + str(source))
     with _rank_refresh_lock:
         if _rank_refresh["running"]:

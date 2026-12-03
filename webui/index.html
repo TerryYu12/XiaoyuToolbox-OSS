@@ -468,6 +468,7 @@
             </div>
             <div class="ph-acts">
               <span class="hud-chip" id="rankingsUpdatedChip">--</span>
+              <a class="btn-hud-secondary" id="btnBackendRefRankings" href="https://shishan.hellomeng.com/heroes/" target="_blank" rel="noopener noreferrer" title="屎山挑战赛（Java 祖传项目排障）英雄榜"><i class="ph ph-arrow-square-out"></i>后端排行榜参考（屎山代码）</a>
               <button class="btn-hud-secondary" id="btnRankingsRefresh"><i class="ph ph-arrows-clockwise"></i>刷新数据</button>
             </div>
           </div>
@@ -478,6 +479,9 @@
             <button class="rank-tab-btn" data-rank="aa_cyber">AA 网络安全榜</button>
             <button class="rank-tab-btn" data-rank="arena">LMArena 偏好榜</button>
             <button class="rank-tab-btn" data-rank="livebench">LiveBench 基准榜</button>
+            <button class="rank-tab-btn" data-rank="livecodebench">LiveCodeBench 代码榜</button>
+            <button class="rank-tab-btn" data-rank="vals">Vals 垂直与聚合榜</button>
+            <button class="rank-tab-btn" data-rank="seal">Scale SEAL 权威榜</button>
             <button class="rank-tab-btn" data-rank="video">视频生成榜</button>
             <button class="rank-tab-btn" data-rank="audio">音频模型榜</button>
             <button class="rank-tab-btn" data-rank="image">生图模型榜</button>
@@ -491,6 +495,8 @@
           <div class="capability-dim-bar" id="capabilityDimBar" style="display:none"></div>
           <div class="capability-dim-bar" id="arenaCategoryBar" style="display:none"></div>
           <div class="capability-dim-bar" id="livebenchCategoryBar" style="display:none"></div>
+          <div class="capability-dim-bar" id="valsCategoryBar" style="display:none"></div>
+          <div class="capability-dim-bar" id="sealCategoryBar" style="display:none"></div>
           <div class="capability-dim-bar" id="videoCategoryBar" style="display:none"></div>
           <div class="capability-dim-bar" id="audioCategoryBar" style="display:none"></div>
           <div class="capability-dim-bar" id="imageCategoryBar" style="display:none"></div>
@@ -510,7 +516,7 @@
             <span class="ph-ico"><i class="ph ph-scales"></i></span>
             <div>
               <h2>模型对比</h2>
-              <p class="ph-desc">选 2–4 个模型，在 AA、Arena 或 LiveBench 数据库中按各自评测口径对比。</p>
+              <p class="ph-desc">选 2–4 个模型，在 AA、Arena、LiveBench 或 Vals AI 数据库中按各自评测口径对比。</p>
             </div>
             <div class="ph-acts">
               <span class="hud-chip" id="compareUpdatedChip">--</span>
@@ -523,6 +529,7 @@
               <option value="aa">Artificial Analysis</option>
               <option value="arena">LMArena</option>
               <option value="livebench">LiveBench</option>
+              <option value="vals">Vals AI（代码与经济价值）</option>
             </select>
             <label id="compareArenaBoardLabel" for="compareArenaBoard" style="display:none">Arena 榜类</label>
             <select id="compareArenaBoard" class="compare-source-select" style="display:none"></select>

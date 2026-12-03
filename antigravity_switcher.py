@@ -492,55 +492,271 @@ def launch_antigravity_desktop() -> bool:
 
 
 # ==========================================
-# 实时官方配额 (RetrieveUserQuotaSummary)
+# 实时官方配额 (RetrieveUserQuotaSummary + FetchAvailableModels)
 # ==========================================
 
+_AG_USER_AGENT = "antigravity/2.36.0"
+_AG_QUOTA_CACHE_TTL = 300  # 5 分钟缓存，降低对上游的查询频率
+_AG_403_BREAKER_TTL = 1800  # 遇 403/TOS_VIOLATION 熔断 30 分钟，防止风控升级
 _AG_QUOTA_CACHE: dict[str, tuple[float, dict]] = {}
+_AG_403_BREAKER: dict[str, tuple[float, str]] = {}
 _AG_QUOTA_LOCK = threading.Lock()
+_AG_DISK_CACHE_LOADED = False
+
+_AG_LOAD_CODE_ASSIST_ENDPOINTS = [
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+]
 _AG_CLOUDCODE_ENDPOINTS = [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
     "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
 ]
+_AG_FETCH_MODELS_ENDPOINTS = [
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+]
 
 
-def _fetch_remote_quota_for_token(token: str, retries: int = 2) -> dict | None:
-    """直接使用 access_token 向 Google Cloud Code 配额端点请求 RetrieveUserQuotaSummary。"""
+def _quota_cache_path() -> Path:
+    return ANTIGRAVITY_ACCOUNTS_FILE.parent / "antigravity_quota_cache.json"
+
+
+def _ensure_disk_cache_loaded() -> None:
+    """进程首次访问时从本地磁盘加载配额快照与 403 熔断状态。"""
+    global _AG_DISK_CACHE_LOADED
+    with _AG_QUOTA_LOCK:
+        if _AG_DISK_CACHE_LOADED:
+            return
+        _AG_DISK_CACHE_LOADED = True
+        cpath = _quota_cache_path()
+        if not cpath.exists():
+            return
+        try:
+            with open(cpath, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return
+            for pid, entry in (raw.get("quotas") or {}).items():
+                if isinstance(entry, dict) and isinstance(entry.get("data"), dict):
+                    _AG_QUOTA_CACHE.setdefault(pid, (float(entry.get("ts") or 0), entry["data"]))
+            now = time.time()
+            for pid, entry in (raw.get("blocked") or {}).items():
+                if isinstance(entry, dict) and float(entry.get("until") or 0) > now:
+                    _AG_403_BREAKER.setdefault(pid, (float(entry["until"]), str(entry.get("reason") or "HTTP 403")))
+        except Exception:
+            pass
+
+
+def _save_disk_cache() -> None:
+    """原子持久化配额快照与 403 熔断态，重启不丢缓存、避免冷启动连刷上游。"""
+    cpath = _quota_cache_path()
+    try:
+        with _AG_QUOTA_LOCK:
+            now = time.time()
+            payload = {
+                "quotas": {
+                    pid: {"ts": ts, "data": data}
+                    for pid, (ts, data) in _AG_QUOTA_CACHE.items()
+                },
+                "blocked": {
+                    pid: {"until": until, "reason": reason}
+                    for pid, (until, reason) in _AG_403_BREAKER.items()
+                    if until > now
+                },
+            }
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file = cpath.with_suffix(".tmp")
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        tmp_file.replace(cpath)
+    except Exception:
+        pass
+
+
+def _clear_403_breaker(pid: str | None) -> None:
+    if not pid:
+        return
+    with _AG_QUOTA_LOCK:
+        existed = _AG_403_BREAKER.pop(pid, None)
+    if existed is not None:
+        _save_disk_cache()
+
+
+def _post_cloudcode(
+    endpoints: list[str],
+    token: str,
+    payload: dict,
+    opener: urllib.request.OpenerDirector,
+    timeout: int = 8,
+) -> tuple[dict | None, int | None, str | None]:
+    """向 CloudCode-PA 端点依次发起 POST，遇 401/403 立即短路返回。"""
+    body = json.dumps(payload).encode("utf-8")
+    last_err = None
+    for endpoint in endpoints:
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "User-Agent": _AG_USER_AGENT,
+            },
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    return (data.get("response") or data), 200, None
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            if e.code in (401, 403):
+                return None, e.code, err_body or f"HTTP {e.code}"
+            last_err = f"HTTP {e.code}"
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+    return None, None, last_err
+
+
+def _fetch_remote_quota_for_token(token: str, retries: int = 1) -> dict | None:
+    """使用 access_token 向 CloudCode-PA 请求用户档位、配额摘要，并在缺少 Gemini 组时回落 fetchAvailableModels。"""
     if not token or not isinstance(token, str):
         return None
     opener = _build_proxy_opener()
-    body = json.dumps({"project": "aicode-consumers"}).encode("utf-8")
-    for attempt in range(retries):
-        for endpoint in _AG_CLOUDCODE_ENDPOINTS:
-            req = urllib.request.Request(
-                endpoint,
-                data=body,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                    "User-Agent": "antigravity/2.34.0",
-                },
-                method="POST"
+    for attempt in range(max(1, retries)):
+        proj = "aicode-consumers"
+        tier_id = None
+
+        lca_data, lca_code, lca_err = _post_cloudcode(
+            _AG_LOAD_CODE_ASSIST_ENDPOINTS,
+            token,
+            {"metadata": {"ideType": "ANTIGRAVITY"}},
+            opener,
+        )
+        if lca_code in (401, 403):
+            return {"_error_code": lca_code, "_error_msg": lca_err or f"HTTP {lca_code}"}
+        if isinstance(lca_data, dict):
+            proj = lca_data.get("cloudaicompanionProject") or proj
+            tier_id = ((lca_data.get("paidTier") or lca_data.get("currentTier") or {}).get("id"))
+
+        summary_data, sum_code, sum_err = _post_cloudcode(
+            _AG_CLOUDCODE_ENDPOINTS,
+            token,
+            {"project": proj},
+            opener,
+        )
+        if sum_code in (401, 403):
+            return {"_error_code": sum_code, "_error_msg": sum_err or f"HTTP {sum_code}"}
+
+        # 检查 retrieveUserQuotaSummary 是否已包含完整 Gemini 5h/weekly
+        parsed_tmp = parse_quota_summary(summary_data) if isinstance(summary_data, dict) else {}
+        need_models = (
+            not isinstance(summary_data, dict)
+            or parsed_tmp.get("gemini_5h_pct") is None
+        )
+
+        models_data = None
+        if need_models:
+            fam_data, fam_code, fam_err = _post_cloudcode(
+                _AG_FETCH_MODELS_ENDPOINTS,
+                token,
+                {"project": proj},
+                opener,
             )
-            try:
-                with opener.open(req, timeout=8) as resp:
-                    if resp.status == 200:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        return data.get("response") or data
-            except urllib.error.HTTPError as e:
-                if e.code == 401:
-                    return None
-            except Exception:
-                pass
-        time.sleep(0.3)
+            if fam_code in (401, 403):
+                return {"_error_code": fam_code, "_error_msg": fam_err or f"HTTP {fam_code}"}
+            if isinstance(fam_data, dict):
+                models_data = fam_data.get("models")
+
+        if isinstance(summary_data, dict) or isinstance(models_data, dict):
+            bundle = dict(summary_data) if isinstance(summary_data, dict) else {}
+            if isinstance(models_data, dict):
+                bundle["models"] = models_data
+            if tier_id:
+                bundle["tier_id"] = tier_id
+            return bundle
+
+        if attempt + 1 < retries:
+            time.sleep(0.3)
     return None
 
 
+def _parse_iso_epoch(reset_time: str | None) -> tuple[datetime | None, int | None]:
+    if not reset_time or not isinstance(reset_time, str):
+        return None, None
+    try:
+        dt = datetime.fromisoformat(reset_time.replace("Z", "+00:00"))
+        return dt, int(dt.timestamp())
+    except Exception:
+        return None, None
+
+
+def _extract_models_fallback(models: dict, tier_id: str | None = None) -> dict:
+    """从 fetchAvailableModels 的 models.quotaInfo 聚合 Gemini / 3P 剩余比例与重置时间。"""
+    now_utc = datetime.now(timezone.utc)
+    is_free = "free" in (tier_id or "").lower()
+
+    best = {
+        "gemini_5h": None,
+        "gemini_weekly": None,
+        "tp_5h": None,
+        "tp_weekly": None,
+    }
+
+    def _consider(slot: str, frac: float, reset_time: str | None, reset_epoch: int | None):
+        cur = best[slot]
+        pct = round(frac * 100, 1)
+        if cur is None or pct < cur[0]:
+            best[slot] = (pct, reset_time, reset_epoch)
+
+    for mid, minfo in models.items():
+        if not isinstance(minfo, dict):
+            continue
+        mid_low = mid.lower()
+        if mid_low.startswith("tab_"):
+            continue
+        qi = minfo.get("quotaInfo")
+        if not isinstance(qi, dict) or qi.get("remainingFraction") is None:
+            continue
+        try:
+            frac = float(qi["remainingFraction"])
+        except Exception:
+            continue
+
+        reset_time = qi.get("resetTime")
+        dt, reset_epoch = _parse_iso_epoch(reset_time)
+        delta_hours = ((dt - now_utc).total_seconds() / 3600.0) if dt else None
+
+        is_gemini = "gemini" in mid_low
+        is_3p = ("claude" in mid_low or "gpt" in mid_low)
+        if not is_gemini and not is_3p:
+            continue
+
+        if delta_hours is not None:
+            is_5h = delta_hours <= 12.0
+        else:
+            is_5h = not (is_gemini and is_free)
+
+        if is_gemini:
+            _consider("gemini_5h" if is_5h else "gemini_weekly", frac, reset_time, reset_epoch)
+        elif is_3p:
+            _consider("tp_5h" if is_5h else "tp_weekly", frac, reset_time, reset_epoch)
+
+    return best
+
+
 def parse_quota_summary(raw_data: dict | None) -> dict:
-    """结构化解析 Antigravity 官方配额各组窗口百分比、重置时间与描述。"""
+    """结构化解析 Antigravity 官方配额各组窗口百分比、重置时间与描述（支持 fetchAvailableModels 兜底）。"""
     if not isinstance(raw_data, dict):
         return {}
     groups = raw_data.get("groups", [])
+    tier_id = raw_data.get("tier_id")
     res = {
+        "tier": tier_id,
         "gemini_5h_pct": None,
         "gemini_5h_reset": None,
         "gemini_5h_reset_epoch": None,
@@ -568,12 +784,7 @@ def parse_quota_summary(raw_data: dict | None) -> dict:
             frac = b.get("remainingFraction")
             pct = round(frac * 100, 1) if frac is not None else None
             reset_time = b.get("resetTime")
-            reset_epoch = None
-            if reset_time:
-                try:
-                    reset_epoch = int(datetime.fromisoformat(reset_time.replace("Z", "+00:00")).timestamp())
-                except Exception:
-                    pass
+            _, reset_epoch = _parse_iso_epoch(reset_time)
             desc = b.get("description") or ""
 
             is_5h = bwin == "5h" or bid.endswith("-5h") or "5h" in bid or "five" in bname
@@ -599,11 +810,23 @@ def parse_quota_summary(raw_data: dict | None) -> dict:
                     res["tp_weekly_pct"] = pct
                     res["tp_weekly_reset"] = reset_time
                     res["tp_weekly_reset_epoch"] = reset_epoch
+
+    models = raw_data.get("models")
+    if isinstance(models, dict) and models:
+        fb = _extract_models_fallback(models, tier_id=tier_id)
+        for prefix in ("gemini_5h", "gemini_weekly", "tp_5h", "tp_weekly"):
+            if res[f"{prefix}_pct"] is None and fb.get(prefix) is not None:
+                pct, rtime, repoch = fb[prefix]
+                res[f"{prefix}_pct"] = pct
+                res[f"{prefix}_reset"] = rtime
+                res[f"{prefix}_reset_epoch"] = repoch
+
     return res
 
 
-def get_antigravity_quota(profile_id: str | None = None, force: bool = False) -> dict:
-    """获取指定预设或当前活跃账号的 Antigravity 实时额度（含 Gemini/3P 5h与周度限额及精确重置时间）。"""
+def get_antigravity_quota(profile_id: str | None = None, force: bool = False, allow_remote: bool = True) -> dict:
+    """获取指定预设或当前活跃账号的 Antigravity 实时额度（5 分钟缓存 + 403 自动熔断 + 支持仅读缓存）。"""
+    _ensure_disk_cache_loaded()
     matrix = load_profiles_data()
     profiles = matrix.get("profiles", [])
     target_profile = None
@@ -638,11 +861,38 @@ def get_antigravity_quota(profile_id: str | None = None, force: bool = False) ->
     cache_key = pid
     now = time.time()
 
-    if not force:
-        with _AG_QUOTA_LOCK:
-            cached = _AG_QUOTA_CACHE.get(cache_key)
-            if cached and (now - cached[0]) < 60:
-                return cached[1]
+    # 1. 403 熔断检查（无论是否 force，熔断期内都不再轰炸上游，防止风控升级）
+    with _AG_QUOTA_LOCK:
+        brk = _AG_403_BREAKER.get(cache_key)
+        if brk and now < brk[0]:
+            remain_min = max(1, int((brk[0] - now) // 60))
+            return {
+                "ok": False,
+                "id": pid,
+                "name": target_profile.get("name"),
+                "email": target_profile.get("email"),
+                "blocked": True,
+                "error": f"403 熔断冷却中（剩 {remain_min}m）：{brk[1][:80]}",
+                "updated_at_local": time.strftime("%H:%M:%S"),
+            }
+        cached = _AG_QUOTA_CACHE.get(cache_key)
+
+    if not force and cached and (now - cached[0]) < _AG_QUOTA_CACHE_TTL:
+        return cached[1]
+
+    if not allow_remote:
+        if cached:
+            stale_res = dict(cached[1])
+            stale_res["stale"] = True
+            return stale_res
+        return {
+            "ok": False,
+            "id": pid,
+            "name": target_profile.get("name"),
+            "email": target_profile.get("email"),
+            "not_fetched": True,
+            "error": "备用号未主动拉取（点击刷新可查询）",
+        }
 
     cred = target_profile.get("credential") or {}
     matrix_dirty = False
@@ -672,7 +922,25 @@ def get_antigravity_quota(profile_id: str | None = None, force: bool = False) ->
 
     # 发起配额查询
     raw_data = _fetch_remote_quota_for_token(access_token)
-    if raw_data is None and refresh_token:
+    if isinstance(raw_data, dict) and raw_data.get("_error_code") == 403:
+        reason = raw_data.get("_error_msg") or "HTTP 403"
+        with _AG_QUOTA_LOCK:
+            _AG_403_BREAKER[cache_key] = (now + _AG_403_BREAKER_TTL, reason)
+        _save_disk_cache()
+        if matrix_dirty:
+            save_profiles_data(matrix)
+        return {
+            "ok": False,
+            "id": pid,
+            "name": target_profile.get("name"),
+            "email": target_profile.get("email"),
+            "blocked": True,
+            "error": f"上游返回 403，已自动熔断冷却 30 分钟：{reason[:80]}",
+            "updated_at_local": time.strftime("%H:%M:%S"),
+        }
+
+    is_401 = isinstance(raw_data, dict) and raw_data.get("_error_code") == 401
+    if (raw_data is None or is_401) and refresh_token:
         ex_res = exchange_rt_for_tokens(refresh_token)
         if ex_res.get("ok") and isinstance(ex_res.get("credential"), dict):
             cred = ex_res["credential"]
@@ -680,19 +948,35 @@ def get_antigravity_quota(profile_id: str | None = None, force: bool = False) ->
             access_token = cred.get("token", {}).get("access_token", "")
             matrix_dirty = True
             raw_data = _fetch_remote_quota_for_token(access_token)
+            if isinstance(raw_data, dict) and raw_data.get("_error_code") == 403:
+                reason = raw_data.get("_error_msg") or "HTTP 403"
+                with _AG_QUOTA_LOCK:
+                    _AG_403_BREAKER[cache_key] = (now + _AG_403_BREAKER_TTL, reason)
+                _save_disk_cache()
+                save_profiles_data(matrix)
+                return {
+                    "ok": False,
+                    "id": pid,
+                    "name": target_profile.get("name"),
+                    "email": target_profile.get("email"),
+                    "blocked": True,
+                    "error": f"上游返回 403，已自动熔断冷却 30 分钟：{reason[:80]}",
+                    "updated_at_local": time.strftime("%H:%M:%S"),
+                }
 
     if matrix_dirty:
         save_profiles_data(matrix)
         if target_profile.get("is_active"):
             write_raw_credential(cred)
 
-    if raw_data:
+    if isinstance(raw_data, dict) and not raw_data.get("_error_code"):
         parsed = parse_quota_summary(raw_data)
         res = {
             "ok": True,
             "id": pid,
             "name": target_profile.get("name"),
             "email": target_profile.get("email") or parse_cred_info(cred).get("email"),
+            "tier": parsed.get("tier"),
             "summary": parsed,
             "raw_groups": raw_data.get("groups", []),
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -700,40 +984,45 @@ def get_antigravity_quota(profile_id: str | None = None, force: bool = False) ->
         }
         with _AG_QUOTA_LOCK:
             _AG_QUOTA_CACHE[cache_key] = (now, res)
+        _save_disk_cache()
         return res
     else:
-        with _AG_QUOTA_LOCK:
-            cached = _AG_QUOTA_CACHE.get(cache_key)
-            if cached:
-                cached_res = dict(cached[1])
-                cached_res["stale"] = True
-                return cached_res
+        if cached:
+            cached_res = dict(cached[1])
+            cached_res["stale"] = True
+            return cached_res
+        err_detail = raw_data.get("_error_msg") if isinstance(raw_data, dict) else None
         return {
             "ok": False,
             "id": pid,
             "name": target_profile.get("name"),
             "email": target_profile.get("email"),
-            "error": "获取官方配额失败（网络超时或账号未授权）",
+            "error": err_detail or "获取官方配额失败（网络超时或账号未授权）",
             "updated_at_local": time.strftime("%H:%M:%S")
         }
 
 
-def get_all_antigravity_quotas(force: bool = False) -> dict:
-    """并发获取账号矩阵中所有预设的实时官方配额与重置时间。"""
+def get_all_antigravity_quotas(force: bool = False, active_id: str | None = None) -> dict:
+    """低风控串行获取账号矩阵配额：默认仅读缓存与当前活跃号，手动 force=True 时串行错峰刷新全部账号。"""
     matrix = load_profiles_data()
     profiles = matrix.get("profiles", [])
     if not profiles:
         return {"ok": True, "quotas": {}}
 
+    effective_active_id = active_id or matrix.get("active_profile_id")
     quotas = {}
-    with ThreadPoolExecutor(max_workers=min(5, len(profiles))) as pool:
-        future_map = {pool.submit(get_antigravity_quota, p["id"], force): p["id"] for p in profiles}
-        for fut in future_map:
-            pid = future_map[fut]
-            try:
-                quotas[pid] = fut.result(timeout=15)
-            except Exception as e:
-                quotas[pid] = {"ok": False, "id": pid, "error": str(e)}
+    remote_queries = 0
+    for p in profiles:
+        pid = p["id"]
+        is_act = (pid == effective_active_id)
+        # 默认进入页面时：当前活跃号允许在缓存失效时查一次，备用号仅读本地缓存（不自动全号池发远程请求）
+        allow_remote = bool(force or is_act)
+        if remote_queries > 0 and force:
+            time.sleep(0.35)
+        qres = get_antigravity_quota(pid, force=force, allow_remote=allow_remote)
+        if allow_remote and not qres.get("not_fetched") and not qres.get("blocked"):
+            remote_queries += 1
+        quotas[pid] = qres
 
     return {"ok": True, "quotas": quotas}
 
@@ -783,7 +1072,7 @@ def get_antigravity_status(include_quotas: bool = True, force_quota: bool = Fals
 
     # 逐账号采集或读取实时官方配额与重置时间
     if include_quotas and profiles:
-        all_quotas = get_all_antigravity_quotas(force=force_quota).get("quotas", {})
+        all_quotas = get_all_antigravity_quotas(force=force_quota, active_id=active_pid).get("quotas", {})
         for p in profiles:
             p["quota"] = all_quotas.get(p["id"])
 
@@ -799,11 +1088,19 @@ def get_antigravity_status(include_quotas: bool = True, force_quota: bool = Fals
     if not active_quota and proc_info.get("isRunning"):
         ls_quota = get_quota_summary(timeout=2)
         if ls_quota:
-            active_quota = {
-                "ok": True,
-                "summary": parse_quota_summary(ls_quota),
-                "raw_groups": ls_quota.get("groups", [])
-            }
+            ls_parsed = parse_quota_summary(ls_quota)
+            if ls_parsed.get("gemini_5h_pct") is not None or ls_parsed.get("gemini_weekly_pct") is not None:
+                active_quota = {
+                    "ok": True,
+                    "summary": ls_parsed,
+                    "raw_groups": ls_quota.get("groups", [])
+                }
+
+    # 若未匹配到矩阵预设且仍无活跃配额，兜底直接按当前凭据查一次（受 5 分钟缓存保护）
+    if not active_quota and not active_pid and raw_cred:
+        cur_q = get_antigravity_quota(None, force=force_quota, allow_remote=True)
+        if cur_q.get("ok"):
+            active_quota = cur_q
 
     legacy_quota = active_quota.get("raw_groups") if active_quota else None
 
@@ -921,6 +1218,7 @@ def save_current_as_profile(name: str, profile_id: str | None = None, notes: str
 
     matrix["active_profile_id"] = pid
     save_profiles_data(matrix)
+    _clear_403_breaker(pid)
     return {
         "ok": True,
         "id": pid,
@@ -989,6 +1287,7 @@ def add_or_update_profile(name: str, credential_input: str | dict, profile_id: s
         })
 
     save_profiles_data(matrix)
+    _clear_403_breaker(pid)
     return {
         "ok": True,
         "id": pid,
