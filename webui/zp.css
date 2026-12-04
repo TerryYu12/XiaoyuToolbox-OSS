@@ -1835,3 +1835,228 @@ body.light .zp-pricing-table tr:hover {
   font-weight: 600;
   white-space: nowrap;
 }
+
+/* ============ Token 消耗热力图卡 ============ */
+#pgDash .zp-heatmap .zp-chart-head {
+  margin-bottom: 4px;
+  gap: 8px;
+}
+#pgDash .zp-hm-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+#pgDash .zp-hm-controls {
+  gap: 5px;
+}
+#pgDash .zp-hm-toggle {
+  margin-left: 0;
+  margin-right: 0;
+}
+#pgDash .zp-hm-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+}
+#pgDash .zp-hm-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+#pgDash .zp-hm-stage {
+  --hm-gap: 3px;
+  --hm-cell: clamp(9px, min(calc((100cqw - 56px) / var(--hm-cols, 27) - var(--hm-gap)), calc((100cqh - 104px) / 7 - var(--hm-gap))), 20px);
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 auto;
+}
+#pgDash .zp-hm-months-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#pgDash .zp-hm-weekdays-spacer {
+  width: 14px;
+  flex: none;
+}
+#pgDash .zp-hm-months {
+  display: grid;
+  grid-template-columns: repeat(var(--hm-cols, 27), var(--hm-cell));
+  gap: var(--hm-gap);
+  font-size: 10px;
+  line-height: 1.1;
+  color: var(--zp-ink-2);
+  height: 12px;
+}
+#pgDash .zp-hm-month {
+  white-space: nowrap;
+  overflow: visible;
+  justify-self: start;
+}
+#pgDash .zp-hm-matrix {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+#pgDash .zp-hm-weekdays {
+  display: grid;
+  grid-template-rows: repeat(7, var(--hm-cell));
+  gap: var(--hm-gap);
+  width: 14px;
+  flex: none;
+  font-size: 9.5px;
+  color: var(--zp-ink-2);
+  text-align: right;
+  align-items: center;
+  line-height: 1;
+}
+#pgDash .zp-hm-grid {
+  display: grid;
+  grid-template-rows: repeat(7, var(--hm-cell));
+  grid-template-columns: repeat(var(--hm-cols, 27), var(--hm-cell));
+  grid-auto-flow: column;
+  gap: var(--hm-gap);
+}
+#pgDash .zp-hm-cell,
+#pgDash .zp-hm-swatch {
+  display: block;
+  width: var(--hm-cell);
+  height: var(--hm-cell);
+  border-radius: 3px;
+  padding: 0;
+  border: 1px solid transparent;
+  box-sizing: border-box;
+  transition: transform .12s ease, border-color .12s ease;
+}
+#pgDash .zp-hm-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 2.5px;
+}
+#pgDash .zp-hm-cell {
+  appearance: none;
+  cursor: pointer;
+}
+#pgDash .zp-hm-cell.is-empty-pad {
+  visibility: hidden;
+  pointer-events: none;
+}
+#pgDash .zp-hm-cell[data-lv="0"],
+#pgDash .zp-hm-swatch[data-lv="0"] {
+  background: var(--zp-soft);
+  border-color: var(--zp-line);
+}
+#pgDash .zp-hm-cell[data-lv="1"],
+#pgDash .zp-hm-swatch[data-lv="1"] {
+  background: color-mix(in srgb, var(--zp-coral) 26%, var(--zp-soft));
+  border-color: color-mix(in srgb, var(--zp-coral) 32%, transparent);
+}
+#pgDash .zp-hm-cell[data-lv="2"],
+#pgDash .zp-hm-swatch[data-lv="2"] {
+  background: color-mix(in srgb, var(--zp-coral) 50%, var(--zp-soft));
+  border-color: color-mix(in srgb, var(--zp-coral) 56%, transparent);
+}
+#pgDash .zp-hm-cell[data-lv="3"],
+#pgDash .zp-hm-swatch[data-lv="3"] {
+  background: color-mix(in srgb, var(--zp-coral) 76%, var(--zp-soft));
+  border-color: color-mix(in srgb, var(--zp-coral) 82%, transparent);
+}
+#pgDash .zp-hm-cell[data-lv="4"],
+#pgDash .zp-hm-swatch[data-lv="4"] {
+  background: var(--zp-coral);
+  border-color: var(--zp-coral);
+}
+#pgDash .zp-hm-cell[data-today="1"] {
+  box-shadow: 0 0 0 1px var(--zp-ink-2);
+}
+#pgDash .zp-hm-cell:hover {
+  transform: scale(1.18);
+  border-color: var(--zp-ink);
+  z-index: 2;
+}
+#pgDash .zp-hm-cell:focus-visible {
+  outline: 2px solid var(--zp-coral);
+  outline-offset: 1px;
+  z-index: 3;
+}
+#pgDash .zp-hm-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 10.5px;
+  color: var(--zp-ink-2);
+}
+#pgDash .zp-hm-note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#pgDash .zp-hm-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+#pgDash .zp-hm-tip {
+  position: absolute;
+  pointer-events: none;
+  background: var(--zp-tip);
+  border: 1px solid var(--zp-line);
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .25);
+  padding: 7px 10px;
+  font-size: 11.5px;
+  color: var(--zp-ink);
+  min-width: 195px;
+  max-width: 260px;
+  z-index: 35;
+}
+body.light #pgDash .zp-hm-tip {
+  box-shadow: 0 10px 30px rgba(22, 28, 52, .16);
+}
+#pgDash .zp-hm-tip .t {
+  color: var(--zp-ink);
+  font-weight: 600;
+  font-size: 11.5px;
+  margin-bottom: 4px;
+}
+#pgDash .zp-hm-tip .row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  line-height: 1.65;
+  color: var(--zp-ink-2);
+}
+#pgDash .zp-hm-tip .row b {
+  color: var(--zp-ink);
+  font-family: var(--zp-num);
+  font-variant-numeric: tabular-nums;
+}
+#pgDash .zp-hm-tip .src-sep {
+  border-top: 1px dashed var(--zp-line);
+  margin-top: 3px;
+  padding-top: 3px;
+}
+@container (max-width: 620px) {
+  #pgDash #zpHeatmapPeakChip,
+  #pgDash #zpHeatmapStreakChip { display: none; }
+}
+@container (max-height: 165px) {
+  #pgDash .zp-hm-foot { display: none; }
+  #pgDash .zp-hm-stage {
+    --hm-cell: clamp(8px, min(calc((100cqw - 56px) / var(--hm-cols, 27) - var(--hm-gap)), calc((100cqh - 76px) / 7 - var(--hm-gap))), 20px);
+  }
+}

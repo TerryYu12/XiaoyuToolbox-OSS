@@ -5022,6 +5022,346 @@ def pulse():
     return out
 
 
+def daily_heatmap(days=365):
+    """按本地自然日与来源聚合多日 Token 消耗（供仪表盘热力图消费）。
+
+    直读全部 12 类原生客户端数据源（与 model_sources_overview 同源同口径，
+    不依赖已停用的 CCS 汇总表），返回各日期下分来源的 token 与请求数明细。
+    """
+    try:
+        days = int(days or 365)
+    except (TypeError, ValueError):
+        days = 365
+    days = max(7, min(366, days))
+    now = int(time.time())
+    lt = time.localtime(now)
+    today0 = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, -1, -1, -1)))
+    start_day0 = today0 - (days - 1) * 86400
+    date_keys = [
+        time.strftime("%Y-%m-%d", time.localtime(start_day0 + i * 86400))
+        for i in range(days)
+    ]
+    start_date = date_keys[0]
+    end_date = date_keys[-1]
+    since_ts = float(start_day0)
+
+    by_day = {}
+
+    def _bump(day_str, src, inp=0, outp=0, cr=0, cw=0, cc=0, reqs=0, total=None):
+        if not day_str or day_str < start_date or day_str > end_date:
+            return
+        i, o = int(round(inp or 0)), int(round(outp or 0))
+        r, w, c = int(round(cr or 0)), int(round(cw or 0)), int(round(cc or 0))
+        tot = int(round(total)) if total is not None else (i + o + r + w + c)
+        rq = int(round(reqs or 0))
+        if not (tot or i or o or r or w or c or rq):
+            return
+        slot = by_day.setdefault(day_str, {}).setdefault(src, {
+            "total": 0, "input": 0, "output": 0,
+            "cache_read": 0, "cache_write": 0, "requests": 0,
+        })
+        slot["total"] += tot
+        slot["input"] += i
+        slot["output"] += o
+        slot["cache_read"] += r
+        slot["cache_write"] += w + c
+        slot["requests"] += rq
+
+    # 1. Claude 本机直读 & cc-haha
+    try:
+        for r in _claude_native_rows(since_ts):
+            ts = r["ts"]
+            if ts < since_ts:
+                continue
+            inp, outp = int(r["input"]), int(r["output"])
+            cr, cc = int(r["cache_read"]), int(r["cache_creation"])
+            if not (inp or outp or cr or cc):
+                continue
+            src = "cc_haha" if r.get("cc_haha") else "claude"
+            d = time.strftime("%Y-%m-%d", time.localtime(ts))
+            _bump(d, src, inp=inp, outp=outp, cr=cr, cc=cc, reqs=1)
+    except Exception:
+        pass
+
+    # 2. DSH
+    try:
+        for dr in _dsh_rows(since_ts) or []:
+            if dr[0] < since_ts:
+                continue
+            d = time.strftime("%Y-%m-%d", time.localtime(dr[0]))
+            _bump(d, "dsh", inp=dr[2], outp=dr[3], cr=dr[4], cw=dr[5], reqs=1)
+    except Exception:
+        pass
+
+    # 3. Hermes（优先 session_model_usage，按活跃区间分摊到自然日）
+    for hname in _active_agents():
+        hdb = _agent_db(hname)
+        if not os.path.exists(hdb):
+            continue
+        try:
+            con = _ro(hdb)
+            tables = [r[0] for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+            sess_cols = [r[1] for r in con.execute("PRAGMA table_info(sessions)").fetchall()]
+            act_expr = ("MAX(COALESCE(s.last_activity_at, 0), COALESCE(s.ended_at, 0), COALESCE(s.started_at, 0))"
+                        if "last_activity_at" in sess_cols
+                        else "COALESCE(s.ended_at, s.started_at, 0)")
+            if "session_model_usage" in tables:
+                smu_cols = [r[1] for r in con.execute(
+                    "PRAGMA table_info(session_model_usage)").fetchall()]
+                t0_expr = "COALESCE(u.first_seen, s.started_at, 0)" if "first_seen" in smu_cols else "COALESCE(s.started_at, 0)"
+                t1_expr = (f"COALESCE(u.last_seen, {act_expr})"
+                           if "last_seen" in smu_cols else act_expr)
+                sql = f"""
+                    SELECT {t0_expr}, {t1_expr},
+                           COALESCE(u.input_tokens, 0), COALESCE(u.output_tokens, 0),
+                           COALESCE(u.cache_read_tokens, 0), COALESCE(u.cache_write_tokens, 0),
+                           COALESCE(u.api_call_count, 1)
+                    FROM session_model_usage u
+                    JOIN sessions s ON u.session_id = s.id
+                    WHERE {t1_expr} >= ? AND {t0_expr} <= ?"""
+            else:
+                call_col = "COALESCE(s.api_call_count, 1)" if "api_call_count" in sess_cols else "1"
+                sql = f"""
+                    SELECT COALESCE(s.started_at, 0), {act_expr},
+                           COALESCE(s.input_tokens, 0), COALESCE(s.output_tokens, 0),
+                           COALESCE(s.cache_read_tokens, 0), COALESCE(s.cache_write_tokens, 0),
+                           {call_col}
+                    FROM sessions s
+                    WHERE {act_expr} >= ? AND COALESCE(s.started_at, 0) <= ?"""
+            for row in con.execute(sql, (since_ts, now)):
+                t0 = row[0] or 0
+                t1 = min(row[1] or t0, now)
+                if t0 <= 0:
+                    continue
+                spread = _session_spread(t0, t1, 86400, start_day0, days)
+                if not spread:
+                    continue
+                calls = int(row[6] or 1)
+                best_idx = spread[-1][0]
+                for idx, frac in spread:
+                    _bump(date_keys[idx], "hermes",
+                          inp=(row[2] or 0) * frac, outp=(row[3] or 0) * frac,
+                          cr=(row[4] or 0) * frac, cw=(row[5] or 0) * frac,
+                          reqs=(calls * frac if calls > 1 else (1 if idx == best_idx else 0)))
+            con.close()
+        except Exception:
+            pass
+
+    # 4. Codex（rollout 按逐响应事件权重分摊累计值到自然日）
+    try:
+        for _path, item in _codex_scan(since_ts).items():
+            if not item[1]:
+                continue
+            mtime, n, cum_in, cum_cached, cum_cw, cum_out = item[1]
+            events = item[3]
+            if events:
+                day_w = {}
+                day_reqs = {}
+                f_all = 0
+                for ev in events:
+                    w = ev[1] + ev[2] + ev[3] + ev[4]
+                    f_all += w
+                    if ev[0] >= since_ts:
+                        d = time.strftime("%Y-%m-%d", time.localtime(ev[0]))
+                        day_w[d] = day_w.get(d, 0) + w
+                        day_reqs[d] = day_reqs.get(d, 0) + 1
+                if f_all > 0:
+                    for d, w_d in day_w.items():
+                        share = w_d / f_all
+                        raw_in = cum_in * share
+                        cr = cum_cached * share
+                        cw = cum_cw * share
+                        outp = cum_out * share
+                        sep = cr > raw_in
+                        pure_in = raw_in if sep else max(raw_in - cr - cw, 0)
+                        tot = (raw_in + cr + outp) if sep else (raw_in + outp)
+                        _bump(d, "codex", inp=pure_in, outp=outp, cr=cr, cw=cw,
+                              reqs=day_reqs.get(d, 0), total=tot)
+                    continue
+            if mtime >= since_ts:
+                d = time.strftime("%Y-%m-%d", time.localtime(mtime))
+                sep = cum_cached > cum_in
+                pure_in = cum_in if sep else max(cum_in - cum_cached - cum_cw, 0)
+                tot = (cum_in + cum_cached + cum_out) if sep else (cum_in + cum_out)
+                _bump(d, "codex", inp=pure_in, outp=cum_out, cr=cum_cached, cw=cum_cw,
+                      reqs=n, total=tot)
+    except Exception:
+        pass
+
+    # 5. ZCode
+    if os.path.exists(ZCODE_DB):
+        try:
+            zcon = _ro(ZCODE_DB)
+            for zr in zcon.execute("""
+                    SELECT date(started_at / 1000, 'unixepoch', 'localtime') AS d,
+                           COUNT(*), COALESCE(SUM(input_tokens), 0),
+                           COALESCE(SUM(output_tokens), 0),
+                           COALESCE(SUM(cache_read_input_tokens), 0),
+                           COALESCE(SUM(cache_creation_input_tokens), 0),
+                           COALESCE(SUM(computed_total_tokens), 0)
+                    FROM model_usage WHERE started_at >= ?
+                    GROUP BY d""", (int(since_ts * 1000),)):
+                inp, outp, cr, cc, tot = zr[2], zr[3], zr[4], zr[5], zr[6]
+                pure_in = max(inp - cr - cc, 0)
+                _bump(zr[0], "zcode", inp=pure_in, outp=outp, cr=cr, cc=cc,
+                      reqs=zr[1], total=(tot or (inp + outp)))
+            zcon.close()
+        except Exception:
+            pass
+
+    # 6. Pi / OMP
+    try:
+        for path in _pi_session_paths():
+            try:
+                if os.path.getmtime(path) < since_ts:
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if not line.strip() or ('"usage"' not in line and '"tokens"' not in line):
+                            continue
+                        try:
+                            entry = json.loads(line)
+                        except (TypeError, ValueError):
+                            continue
+                        if not isinstance(entry, dict):
+                            continue
+                        kind = entry.get("type")
+                        msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+                        if kind == "message":
+                            if msg.get("role") != "assistant":
+                                continue
+                            usage = msg.get("usage") or entry.get("usage")
+                        elif kind in ("usage", "compaction", "branch_summary"):
+                            usage = entry.get("usage") or entry.get("tokens") or msg.get("usage")
+                        else:
+                            continue
+                        if not isinstance(usage, dict):
+                            continue
+                        ts = _record_timestamp(
+                            msg.get("timestamp"), entry.get("timestamp"),
+                            msg.get("time"), entry.get("time"))
+                        if not ts or ts < since_ts:
+                            continue
+                        v = _usage_fields(usage)
+                        rep = v.pop("total_tokens", 0)
+                        d = time.strftime("%Y-%m-%d", time.localtime(ts))
+                        _bump(d, "pi", inp=v.get("input", 0),
+                              outp=v.get("output", 0) + v.get("reasoning", 0),
+                              cr=v.get("cache_read", 0), cw=v.get("cache_write", 0),
+                              reqs=1, total=(rep or None))
+            except OSError:
+                continue
+    except Exception:
+        pass
+
+    # 7. OpenCode（客户端 DB + WAL 残页抢救）
+    try:
+        op_db = next((p for p in _opencode_db_candidates() if os.path.isfile(p)), None)
+        if op_db:
+            for raw_time, role, _nm, raw_tokens, raw_usage, message_time, timestamp, _prov in _sqlite_data_rows(op_db):
+                if role != "assistant":
+                    continue
+                tokens = _json_object(raw_tokens) or _json_object(raw_usage)
+                if not tokens:
+                    continue
+                ts = _record_timestamp(message_time, raw_time, timestamp)
+                if not ts or ts < since_ts:
+                    continue
+                v = _usage_fields(tokens)
+                v.pop("total_tokens", None)
+                d = time.strftime("%Y-%m-%d", time.localtime(ts))
+                _bump(d, "opencode", inp=v.get("input", 0),
+                      outp=v.get("output", 0) + v.get("reasoning", 0),
+                      cr=v.get("cache_read", 0), cw=v.get("cache_write", 0), reqs=1)
+        for sr in _opencode_salvage_rows(since_ts):
+            ts = sr.get("ts")
+            if not ts or ts < since_ts:
+                continue
+            d = time.strftime("%Y-%m-%d", time.localtime(ts))
+            _bump(d, "opencode", inp=sr.get("input", 0),
+                  outp=(sr.get("output") or 0) + (sr.get("reasoning") or 0),
+                  cr=sr.get("cache_read", 0), cw=sr.get("cache_write", 0), reqs=1)
+    except Exception:
+        pass
+
+    # 8. Xiaomi MiMo
+    try:
+        mimo_db = next((p for p in _mimocode_db_candidates() if os.path.isfile(p)), None)
+        if mimo_db:
+            for raw_time, role, _nm, raw_tokens, raw_usage, message_time, timestamp, _prov in _sqlite_data_rows(mimo_db):
+                if role != "assistant":
+                    continue
+                tokens = _json_object(raw_tokens) or _json_object(raw_usage)
+                if not tokens:
+                    continue
+                ts = _record_timestamp(message_time, raw_time, timestamp)
+                if not ts or ts < since_ts:
+                    continue
+                v = _usage_fields(tokens)
+                v.pop("total_tokens", None)
+                d = time.strftime("%Y-%m-%d", time.localtime(ts))
+                _bump(d, "xiaomi_mimo", inp=v.get("input", 0),
+                      outp=v.get("output", 0) + v.get("reasoning", 0),
+                      cr=v.get("cache_read", 0), cw=v.get("cache_write", 0), reqs=1)
+    except Exception:
+        pass
+
+    # 9. WorkBuddy
+    try:
+        if os.path.isdir(WORKBUDDY_TRACE_DIR):
+            for path in glob.glob(os.path.join(WORKBUDDY_TRACE_DIR, "**", "trace_*.json"), recursive=True):
+                try:
+                    if os.path.getmtime(path) < since_ts:
+                        continue
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        trace = json.load(fh)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(trace, dict):
+                    continue
+                ts = _record_timestamp(
+                    trace.get("timestamp"), trace.get("createdAt"), trace.get("created_at"),
+                    trace.get("startTime"), trace.get("time"))
+                if not ts or ts < since_ts:
+                    continue
+                d = time.strftime("%Y-%m-%d", time.localtime(ts))
+                for _nm, val in _workbuddy_trace_models(trace):
+                    _bump(d, "workbuddy", inp=val.get("input", 0),
+                          outp=val.get("output", 0) + val.get("reasoning", 0),
+                          cr=val.get("cache_read", 0), cw=val.get("cache_write", 0),
+                          reqs=1, total=(val.get("total_tokens") or None))
+    except Exception:
+        pass
+
+
+    # 11. Antigravity
+    try:
+        agt = antigravity_tokens(since=since_ts)
+        if agt.get("available"):
+            for item in agt.get("by_day") or []:
+                inp = int(item.get("input") or 0)
+                outp = int(item.get("output") or 0)
+                cr = int(item.get("cache_read") or 0)
+                _bump(item.get("date"), "antigravity", inp=inp, outp=outp, cr=cr,
+                      reqs=int(item.get("requests") or 0), total=inp + outp + cr)
+    except Exception:
+        pass
+
+    entries = [
+        {"date": d, "sources": by_day[d]}
+        for d in sorted(by_day.keys())
+    ]
+    return {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "available": True,
+        "days": days,
+        "start_date": start_date,
+        "end_date": end_date,
+        "entries": entries,
+    }
+
+
 if __name__ == "__main__":
     try:
         sys_enc = "utf-8"

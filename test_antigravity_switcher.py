@@ -313,6 +313,18 @@ class TestAntigravitySwitcher(unittest.TestCase):
         self.assertEqual(res_pro["tp_5h_pct"], 100.0)
         self.assertEqual(res_pro["tp_weekly_pct"], 50.0)
 
+        # Pro 满血账号：models 仅返回 1.0 + 5h 重置时，绝不臆测周限额为 100%
+        raw_pro_full = {
+            "tier_id": "g1-pro-tier",
+            "groups": [],
+            "models": {
+                "gemini-3-flash": {"quotaInfo": {"remainingFraction": 1.0, "resetTime": reset_5h}},
+            },
+        }
+        res_pro_full = antigravity_switcher.parse_quota_summary(raw_pro_full)
+        self.assertEqual(res_pro_full["gemini_5h_pct"], 100.0)
+        self.assertIsNone(res_pro_full["gemini_weekly_pct"])
+
         # Free 账号：models 的 7 天重置归入 gemini_weekly_pct
         raw_free = {
             "tier_id": "free-tier",
@@ -373,6 +385,26 @@ class TestAntigravitySwitcher(unittest.TestCase):
         self.assertTrue(res_force["quotas"]["p-act"]["ok"])
         self.assertTrue(res_force["quotas"]["p-std"]["ok"])
         self.assertEqual(mock_fetch.call_count, 3)
+
+    @patch("antigravity_switcher._fetch_remote_quota_for_token")
+    def test_incomplete_quota_without_gemini_not_cached(self, mock_fetch):
+        mock_fetch.return_value = {
+            "tier_id": "g1-pro-tier",
+            "groups": [
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0}],
+                }
+            ],
+        }
+        c1 = {"token": {"access_token": "valid_tok_incomplete", "expiry": "2030-01-01T00:00:00Z"}, "id_token_email": "inc@gmail.com"}
+        antigravity_switcher.add_or_update_profile("残缺号", c1, profile_id="p-inc")
+
+        r1 = antigravity_switcher.get_antigravity_quota("p-inc", force=True)
+        self.assertTrue(r1["ok"])
+        self.assertIsNone(r1["summary"]["gemini_5h_pct"])
+        self.assertIsNone(r1["summary"]["gemini_weekly_pct"])
+        self.assertNotIn("p-inc", antigravity_switcher._AG_QUOTA_CACHE)
 
 
 if __name__ == "__main__":

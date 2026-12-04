@@ -538,6 +538,9 @@ def _ensure_disk_cache_loaded() -> None:
                 return
             for pid, entry in (raw.get("quotas") or {}).items():
                 if isinstance(entry, dict) and isinstance(entry.get("data"), dict):
+                    summary = entry["data"].get("summary") or {}
+                    if summary.get("gemini_5h_pct") is None and summary.get("gemini_weekly_pct") is None:
+                        continue
                     _AG_QUOTA_CACHE.setdefault(pid, (float(entry.get("ts") or 0), entry["data"]))
             now = time.time()
             for pid, entry in (raw.get("blocked") or {}).items():
@@ -982,9 +985,11 @@ def get_antigravity_quota(profile_id: str | None = None, force: bool = False, al
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "updated_at_local": time.strftime("%H:%M:%S")
         }
-        with _AG_QUOTA_LOCK:
-            _AG_QUOTA_CACHE[cache_key] = (now, res)
-        _save_disk_cache()
+        has_gemini = parsed.get("gemini_5h_pct") is not None or parsed.get("gemini_weekly_pct") is not None
+        if has_gemini or raw_data.get("models") is not None:
+            with _AG_QUOTA_LOCK:
+                _AG_QUOTA_CACHE[cache_key] = (now, res)
+            _save_disk_cache()
         return res
     else:
         if cached:
@@ -1162,6 +1167,7 @@ def switch_antigravity_account(target: str, restart: bool = True) -> dict:
     target_profile["last_used_at"] = datetime.now().isoformat()
     matrix["active_profile_id"] = target_profile["id"]
     save_profiles_data(matrix)
+
 
     # 5. 重新拉起客户端
     launched = False

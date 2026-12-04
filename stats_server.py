@@ -92,6 +92,10 @@ _ZP_CACHE = {"ts": 0.0, "data": None}
 _VT_LOCK = threading.Lock()
 _VT_CACHE = {}          # range_min -> {"ts": float, "data": payload}
 
+# 仪表盘 Token 消耗热力图（/api/stats/daily-heatmap）的单飞缓存：默认缓存 60s
+_HEATMAP_LOCK = threading.Lock()
+_HEATMAP_CACHE = {"ts": 0.0, "days": 0, "data": None}
+
 
 # ============================================================
 # 仪表盘 · 天气卡（2026-10-03）
@@ -1124,6 +1128,48 @@ class Handler(BaseHTTPRequestHandler):
                     payload = stats_api.rate_series(rng)
                     _VT_CACHE[rng] = {"ts": time.time(), "data": payload}
                     return self._json(payload)
+
+            if p == "/api/stats/daily-heatmap":
+                try:
+                    days = int((q.get("days") or ["365"])[0])
+                except (TypeError, ValueError):
+                    days = 365
+                days = max(7, min(366, days))
+                force = (q.get("force") or ["0"])[0] in ("1", "true")
+                with _HEATMAP_LOCK:
+                    now_t = time.time()
+                    cached = _HEATMAP_CACHE["data"]
+                    if (not force and cached is not None
+                            and now_t - _HEATMAP_CACHE["ts"] < 60.0
+                            and _HEATMAP_CACHE["days"] >= days):
+                        if _HEATMAP_CACHE["days"] == days:
+                            return self._json(cached)
+                        # 从更长窗口缓存直接切片，切换 90/180/365 天免重扫
+                        end_d = datetime.date.today()
+                        start_d = (end_d - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
+                        sliced = dict(cached)
+                        sliced["days"] = days
+                        sliced["start_date"] = start_d
+                        sliced["entries"] = [
+                            e for e in cached.get("entries", [])
+                            if (e.get("date") or "") >= start_d
+                        ]
+                        return self._json(sliced)
+                    fetch_days = max(days, 365)
+                    payload = stats_api.daily_heatmap(fetch_days)
+                    _HEATMAP_CACHE.update(ts=time.time(), days=fetch_days, data=payload)
+                    if fetch_days == days:
+                        return self._json(payload)
+                    end_d = datetime.date.today()
+                    start_d = (end_d - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
+                    sliced = dict(payload)
+                    sliced["days"] = days
+                    sliced["start_date"] = start_d
+                    sliced["entries"] = [
+                        e for e in payload.get("entries", [])
+                        if (e.get("date") or "") >= start_d
+                    ]
+                    return self._json(sliced)
 
             # === 仪表盘新增卡（2026-10-03）：天气 / 系统监控 ===
             if p == "/api/weather":

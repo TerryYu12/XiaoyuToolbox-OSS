@@ -426,6 +426,9 @@
     // v-t 图时间筛选：默认最近 1 小时；非默认窗（3h/6h/12h/24h）走 /rate-series 独立取数
     vtRange: (() => { const r = parseInt(localStorage.getItem('zp_vt_range'), 10); return ZP_VT_RANGES.includes(r) ? r : 60; })(),
     vt: null, vtErr: false,
+    heatmap: null, heatmapTs: 0, heatmapErr: false, heatmapLoading: false,
+    heatmapDays: (() => { const d = parseInt(localStorage.getItem('zp_hm_days'), 10); return [90, 180, 365].includes(d) ? d : 180; })(),
+    heatmapMetric: (() => { const m = localStorage.getItem('zp_hm_metric'); return ['total', 'io', 'output', 'requests'].includes(m) ? m : 'total'; })(),
     // 2026-10-03 新增卡：时钟时区、天气（数据 + 城市 + 取数时间戳）、系统监控快照
     clockTimezone: 'local',
     weather: null, weatherCity: '', weatherTs: 0,
@@ -555,6 +558,7 @@
       }
     }
     await zpFetchVt();
+    zpFetchHeatmap(force);
     zpRenderLive();
     zpUpdateToolWhen();
     // 自愈：桌面窗口常在 8790 就绪前完成首屏（loadData 全败退回样本），
@@ -592,6 +596,29 @@
     zpRenderRateVt();
   }
 
+  async function zpFetchHeatmap(force = false) {
+    if (!force && ZP_STATE.heatmap && Date.now() - ZP_STATE.heatmapTs < 60000) return;
+    if (ZP_STATE.heatmapLoading && !force) return;
+    ZP_STATE.heatmapLoading = true;
+    try {
+      const url = `${API_BASE}/daily-heatmap?days=365${force ? '&force=1' : ''}`;
+      const d = await fetchWithRetry(url, 45000, 1);
+      if (d && d.available !== false && Array.isArray(d.entries)) {
+        ZP_STATE.heatmap = d;
+        ZP_STATE.heatmapTs = Date.now();
+        ZP_STATE.heatmapErr = false;
+      } else {
+        ZP_STATE.heatmapErr = true;
+      }
+    } catch (e) {
+      console.warn('[ZenPulse] /daily-heatmap 不可用（旧版后台？）:', e && e.message || e);
+      ZP_STATE.heatmapErr = /HTTP 404/.test(e && e.message || '');
+    } finally {
+      ZP_STATE.heatmapLoading = false;
+    }
+    zpRenderHeatmap();
+  }
+
   // ============================================================
   // 仪表盘卡片网格编辑器：布局存 localStorage（zpDashLayoutV1）。
   // 长按卡片 600ms 进入编辑：右/下边缘拉动调大小、× 删除、＋ 添加、完成退出。
@@ -610,6 +637,7 @@
     'rate-vt': { title: '请求速率（v-t图）', w: 12, h: 6 },
     stream: { title: '请求流', w: 12, h: 6 },
     models: { title: '模型占比', w: 7, h: 14 },
+    heatmap: { title: 'Token 消耗热力图', w: 12, h: 6 },
     clock: { title: '时钟', w: 2, h: 3 },
     weather: { title: '天气', w: 5, h: 3 },
     sysmon: { title: '系统监控', w: 2, h: 4 },
@@ -624,7 +652,7 @@
     order: [
       'hero', 'quota', 'kpi-tokens', 'kpi-hit', 'agents', 'kpi-cost',
       'kpi-inout', 'clock', 'models', 'weather', 'sysmon', 'budget',
-      'area', 'stream', 'rate-vt'
+      'area', 'heatmap', 'stream', 'rate-vt'
     ],
     size: {
       quota: [4, 3],
@@ -636,6 +664,7 @@
       agents: [5, 10],
       ripple: [12, 5],
       area: [12, 6],
+      heatmap: [12, 6],
       budget: [3, 4],
       stream: [12, 6],
       models: [7, 14],
@@ -1281,6 +1310,7 @@
             else if (id === 'clock') zpRenderClock();
             else if (id === 'weather') zpRenderWeather();
             else if (id === 'sysmon') zpRenderSysmon();
+            else if (id === 'heatmap') zpRenderHeatmap();
           }
           zpLayoutSave();
           menu.remove();
@@ -2603,6 +2633,379 @@
     });
   }
 
+  // ============ Token 消耗热力图 ============
+  function zpHeatmapFallbackEntries() {
+    const map = {};
+    const P = ZP_STATE.pulse;
+    if (P && P.tools_series && Array.isArray(P.tools_dates)) {
+      const dates = P.tools_dates;
+      Object.entries(P.tools_series).forEach(([app, arr]) => {
+        const src = zpToolSourceId({ app_type: app }) || app;
+        (arr || []).forEach((item, idx) => {
+          const d = dates[idx];
+          if (!d || !item) return;
+          const tot = Number(item.tokens) || 0;
+          const reqs = Number(item.requests) || 0;
+          if (!tot && !reqs) return;
+          const slot = (map[d] = map[d] || {});
+          const s = (slot[src] = slot[src] || {
+            total: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, requests: 0
+          });
+          s.total += tot;
+          s.input += Number(item.input) || 0;
+          s.output += Number(item.output) || 0;
+          s.cache_read += Number(item.cache_read) || 0;
+          s.cache_write += Number(item.cache_creation) || 0;
+          s.requests += reqs;
+        });
+      });
+    }
+    if (Object.keys(map).length === 0 && Array.isArray(state.dailyData)) {
+      state.dailyData.forEach(item => {
+        if (!item || !item.date) return;
+        const inp = Number(item.input) || 0;
+        const outp = Number(item.output) || 0;
+        const cr = Number(item.cache_read) || 0;
+        const cc = Number(item.cache_creation) || 0;
+        const tot = inp + outp + cr + cc;
+        if (!tot && !item.requests) return;
+        map[item.date] = {
+          ccs: { total: tot, input: inp, output: outp, cache_read: cr, cache_write: cc, requests: Number(item.requests) || 0 }
+        };
+      });
+    }
+    return map;
+  }
+
+  function zpHeatmapSourceLabel(id) {
+    const found = MODEL_SOURCE_OPTIONS.find(s => s.id === id);
+    if (found) return found.label;
+    if (id === 'ccs') return 'CCS 代理日志';
+    return id;
+  }
+
+  function zpRenderHeatmap() {
+    const gridEl = zpEl('zpHeatmapGrid');
+    const monthsEl = zpEl('zpHeatmapMonths');
+    const stageEl = zpEl('zpHeatmapStage');
+    const bodyEl = zpEl('zpHeatmapBody');
+    const tipEl = zpEl('zpHeatmapTip');
+    const subEl = zpEl('zpHeatmapSub');
+    const peakChip = zpEl('zpHeatmapPeakChip');
+    const streakChip = zpEl('zpHeatmapStreakChip');
+    const noteEl = zpEl('zpHeatmapNote');
+    if (!gridEl || !monthsEl || !stageEl) return;
+
+    const days = ZP_STATE.heatmapDays || 180;
+    const metric = ZP_STATE.heatmapMetric || 'total';
+    const enabled = new Set(state.enabledModelSources || MODEL_SOURCE_IDS);
+    const hasLive = Boolean(ZP_STATE.heatmap && Array.isArray(ZP_STATE.heatmap.entries));
+
+    const entryMap = {};
+    if (hasLive) {
+      ZP_STATE.heatmap.entries.forEach(e => {
+        if (e && e.date) entryMap[e.date] = e.sources || {};
+      });
+    } else {
+      Object.assign(entryMap, zpHeatmapFallbackEntries());
+    }
+
+    const now = new Date();
+    const todayMid = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const todayKey = zpLocalDateKey(todayMid);
+    const startMid = new Date(todayMid);
+    startMid.setDate(startMid.getDate() - (days - 1));
+
+    const dayList = [];
+    const weekdayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    for (let i = 0; i < days; i++) {
+      const dt = new Date(startMid);
+      dt.setDate(startMid.getDate() + i);
+      const dateStr = zpLocalDateKey(dt);
+      const rawSources = entryMap[dateStr] || {};
+      let total = 0, input = 0, output = 0, cacheRead = 0, cacheWrite = 0, requests = 0;
+      const srcRows = [];
+      Object.entries(rawSources).forEach(([srcId, s]) => {
+        if (hasLive && !enabled.has(srcId)) return;
+        const sTot = Number(s.total) || 0;
+        const sIn = Number(s.input) || 0;
+        const sOut = Number(s.output) || 0;
+        const sCr = Number(s.cache_read) || 0;
+        const sCw = Number(s.cache_write) || 0;
+        const sReq = Number(s.requests) || 0;
+        if (!(sTot || sIn || sOut || sCr || sCw || sReq)) return;
+        total += sTot;
+        input += sIn;
+        output += sOut;
+        cacheRead += sCr;
+        cacheWrite += sCw;
+        requests += sReq;
+        const sVal = metric === 'requests' ? sReq
+          : (metric === 'output' ? sOut : (metric === 'io' ? (sIn + sOut) : sTot));
+        srcRows.push({ id: srcId, label: zpHeatmapSourceLabel(srcId), total: sTot, val: sVal, requests: sReq });
+      });
+      srcRows.sort((a, b) => b.val - a.val || b.total - a.total);
+      const io = input + output;
+      const val = metric === 'requests' ? requests
+        : (metric === 'output' ? output : (metric === 'io' ? io : total));
+      dayList.push({
+        date: dateStr,
+        month: dt.getMonth() + 1,
+        dom: dt.getDate(),
+        dow: dt.getDay(),
+        weekLabel: weekdayNames[dt.getDay()],
+        total, io, input, output, cacheRead, cacheWrite, requests, val,
+        topSources: srcRows
+      });
+    }
+
+    const positiveVals = dayList.map(d => d.val).filter(v => v > 0).sort((a, b) => a - b);
+    const qAt = p => {
+      if (!positiveVals.length) return 0;
+      const idx = Math.min(positiveVals.length - 1, Math.floor((positiveVals.length - 1) * p));
+      return positiveVals[idx];
+    };
+    const q1 = qAt(0.25), q2 = qAt(0.5), q3 = qAt(0.75), maxVal = positiveVals.length ? positiveVals[positiveVals.length - 1] : 0;
+    const levelOf = v => {
+      if (v <= 0 || maxVal <= 0) return 0;
+      if (positiveVals.length < 4 || q1 === q3) {
+        return Math.min(4, Math.max(1, Math.ceil(v / maxVal * 4)));
+      }
+      if (v <= q1) return 1;
+      if (v <= q2) return 2;
+      if (v <= q3) return 3;
+      return 4;
+    };
+
+    const sumMetric = dayList.reduce((a, d) => a + d.val, 0);
+    const activeDays = dayList.filter(d => d.val > 0).length;
+    let peakDay = null;
+    dayList.forEach(d => {
+      if (d.val > 0 && (!peakDay || d.val > peakDay.val)) peakDay = d;
+    });
+    let streak = 0;
+    let si = dayList.length - 1;
+    if (si >= 0 && dayList[si].val <= 0) si--;
+    while (si >= 0 && dayList[si].val > 0) { streak++; si--; }
+
+    const fmtMetric = v => metric === 'requests' ? `${formatCompact(v)} 次` : `${formatCompact(v)} tokens`;
+    if (subEl) {
+      if (ZP_STATE.heatmapLoading && !hasLive) {
+        subEl.textContent = '正在扫描本机历史用量…';
+      } else if (ZP_STATE.heatmapErr && !hasLive) {
+        subEl.textContent = '旧版后台仅展示部分近期数据，重打包后可看全量';
+      } else {
+        subEl.textContent = `近 ${days} 天 · 累计 ${fmtMetric(sumMetric)} · 活跃 ${activeDays} 天`;
+      }
+    }
+    if (peakChip) {
+      peakChip.textContent = peakDay ? `峰值 ${formatCompact(peakDay.val)}` : '峰值 --';
+      peakChip.title = peakDay ? `单日峰值：${peakDay.date} (${fmtMetric(peakDay.val)})` : '暂无峰值数据';
+    }
+    if (streakChip) {
+      streakChip.textContent = `连续 ${streak} 天`;
+    }
+    if (noteEl) {
+      const metricName = metric === 'requests' ? '请求数'
+        : (metric === 'output' ? '纯输出生成' : (metric === 'io' ? '新输入 + 输出' : '总 Token'));
+      noteEl.textContent = hasLive
+        ? `${metricName} · 已勾选 ${enabled.size} / ${MODEL_SOURCE_IDS.length} 个来源 · 日期按本机自然日`
+        : '旧版后台降级口径（建议重打包启用全源历史热力图）';
+    }
+
+    const startDow = (startMid.getDay() + 6) % 7; // 周一=0 .. 周日=6
+    const totalSlots = startDow + dayList.length;
+    const cols = Math.ceil(totalSlots / 7);
+    stageEl.style.setProperty('--hm-cols', String(cols));
+
+    // 月份刻度：列内出现 1 号（或首列起始月）时标出；列距过近时不重叠显示
+    const colDays = Array.from({ length: cols }, () => []);
+    dayList.forEach((d, i) => {
+      colDays[Math.floor((startDow + i) / 7)].push(d);
+    });
+    const monthLabels = [];
+    let lastLabeledCol = -3;
+    for (let c = 0; c < cols; c++) {
+      const cds = colDays[c];
+      if (!cds.length) continue;
+      const firstOfMonth = cds.find(d => d.dom === 1);
+      if (c === 0) {
+        if (!colDays[1]?.some(d => d.dom === 1) && cds[0].dom <= 25) {
+          monthLabels.push(`<span class="zp-hm-month" style="grid-column:${c + 1}">${cds[0].month}月</span>`);
+          lastLabeledCol = c;
+        }
+      } else if (firstOfMonth && c - lastLabeledCol >= 2) {
+        monthLabels.push(`<span class="zp-hm-month" style="grid-column:${c + 1}">${firstOfMonth.month}月</span>`);
+        lastLabeledCol = c;
+      }
+    }
+    monthsEl.innerHTML = monthLabels.join('');
+
+    const parts = [];
+    for (let p = 0; p < startDow; p++) {
+      parts.push('<span class="zp-hm-cell is-empty-pad" aria-hidden="true"></span>');
+    }
+    dayList.forEach((d, i) => {
+      const lv = levelOf(d.val);
+      const isToday = d.date === todayKey;
+      const aria = d.val > 0
+        ? `${d.date} ${d.weekLabel}：${fmtMetric(d.val)}，总计 ${formatCompact(d.total)}，${formatNumber(d.requests)} 次请求`
+        : `${d.date} ${d.weekLabel}：无消耗`;
+      parts.push(
+        `<button type="button" class="zp-hm-cell" data-idx="${i}" data-date="${d.date}" data-lv="${lv}"` +
+        `${isToday ? ' data-today="1"' : ''} tabindex="${isToday ? '0' : '-1'}" ` +
+        `aria-label="${escapeHtml(aria)}"></button>`
+      );
+    });
+    gridEl.innerHTML = parts.join('');
+    if (!gridEl.querySelector('[tabindex="0"]')) {
+      const firstCell = gridEl.querySelector('button.zp-hm-cell');
+      if (firstCell) firstCell.setAttribute('tabindex', '0');
+    }
+    gridEl._hmDays = dayList;
+    gridEl._hmMeta = { startDow, cols };
+    if (tipEl) tipEl.hidden = true;
+
+    // 自动滚到最右侧（最近日期），窄卡缩放时默认看最新一周
+    const scrollEl = zpEl('zpHeatmapScroll');
+    if (scrollEl && scrollEl.scrollWidth > scrollEl.clientWidth) {
+      scrollEl.scrollLeft = scrollEl.scrollWidth - scrollEl.clientWidth;
+    }
+  }
+
+  function zpShowHeatmapTip(btn) {
+    const gridEl = zpEl('zpHeatmapGrid');
+    const bodyEl = zpEl('zpHeatmapBody');
+    const tipEl = zpEl('zpHeatmapTip');
+    if (!gridEl || !bodyEl || !tipEl || !gridEl._hmDays) return;
+    const idx = Number(btn.getAttribute('data-idx'));
+    const d = gridEl._hmDays[idx];
+    if (!d) return;
+
+    const topHtml = d.topSources.slice(0, 4).map(s =>
+      `<div class="row"><span>${escapeHtml(s.label)}</span><b>${formatCompact(s.total)}</b></div>`
+    ).join('');
+    tipEl.innerHTML = `
+      <div class="t">${d.date} ${d.weekLabel}${d.topSources.length ? ` · ${formatNumber(d.requests)} 次请求` : ''}</div>
+      ${d.total > 0 || d.requests > 0 ? `
+        <div class="row"><span>总 Token</span><b>${formatCompact(d.total)}</b></div>
+        <div class="row"><span>新输入 / 输出</span><b>${formatCompact(d.input)} / ${formatCompact(d.output)}</b></div>
+        <div class="row"><span>缓存读 / 写</span><b>${formatCompact(d.cacheRead)} / ${formatCompact(d.cacheWrite)}</b></div>
+        ${topHtml ? `<div class="src-sep">${topHtml}</div>` : ''}
+      ` : '<div class="row"><span>当日无消耗记录</span><b>0</b></div>'}
+    `;
+    tipEl.hidden = false;
+    const br = bodyEl.getBoundingClientRect();
+    const cr = btn.getBoundingClientRect();
+    const tw = tipEl.offsetWidth || 200;
+    const th = tipEl.offsetHeight || 110;
+    const bw = bodyEl.clientWidth || 300;
+    const bh = bodyEl.clientHeight || 180;
+    const cellTop = cr.top - br.top;
+    const cellBot = cr.bottom - br.top;
+    const cellLeft = cr.left - br.left;
+    const cellRight = cr.right - br.left;
+    let left = cellLeft + cr.width / 2 - tw / 2;
+    let top;
+    if (cellTop >= th + 8) {
+      top = cellTop - th - 8;
+    } else if (bh - cellBot >= th + 8) {
+      top = cellBot + 8;
+    } else {
+      // 上下空间均不足时，贴格子左/右侧弹出并严格钳位在卡片内，防止 overflow:hidden 裁剪
+      left = (cellLeft >= tw + 12) ? (cellLeft - tw - 10) : (cellRight + 10);
+      top = cellTop + cr.height / 2 - th / 2;
+    }
+    left = Math.max(4, Math.min(left, Math.max(4, bw - tw - 4)));
+    top = Math.max(2, Math.min(top, Math.max(2, bh - th - 2)));
+    tipEl.style.left = `${Math.round(left)}px`;
+    tipEl.style.top = `${Math.round(top)}px`;
+  }
+
+  function zpBindHeatmap() {
+    const gridEl = zpEl('zpHeatmapGrid');
+    const tipEl = zpEl('zpHeatmapTip');
+    if (gridEl && !gridEl._hmBound) {
+      gridEl._hmBound = true;
+      gridEl.addEventListener('pointerover', e => {
+        const btn = e.target.closest('button.zp-hm-cell');
+        if (btn) zpShowHeatmapTip(btn);
+      });
+      gridEl.addEventListener('pointerleave', () => {
+        if (tipEl && !gridEl.contains(document.activeElement)) tipEl.hidden = true;
+      });
+      gridEl.addEventListener('focusin', e => {
+        const btn = e.target.closest('button.zp-hm-cell');
+        if (!btn) return;
+        gridEl.querySelectorAll('button.zp-hm-cell[tabindex="0"]').forEach(el => {
+          if (el !== btn) el.setAttribute('tabindex', '-1');
+        });
+        btn.setAttribute('tabindex', '0');
+        zpShowHeatmapTip(btn);
+      });
+      gridEl.addEventListener('focusout', e => {
+        if (tipEl && (!e.relatedTarget || !gridEl.contains(e.relatedTarget))) {
+          tipEl.hidden = true;
+        }
+      });
+      gridEl.addEventListener('keydown', e => {
+        const btn = e.target.closest('button.zp-hm-cell');
+        if (!btn || !gridEl._hmDays) return;
+        if (e.key === 'Escape') {
+          if (tipEl) tipEl.hidden = true;
+          return;
+        }
+        const cur = Number(btn.getAttribute('data-idx'));
+        let next = null;
+        if (e.key === 'ArrowRight') next = cur + 7;
+        else if (e.key === 'ArrowLeft') next = cur - 7;
+        else if (e.key === 'ArrowDown') next = cur + 1;
+        else if (e.key === 'ArrowUp') next = cur - 1;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = gridEl._hmDays.length - 1;
+        if (next === null) return;
+        e.preventDefault();
+        next = Math.max(0, Math.min(gridEl._hmDays.length - 1, next));
+        const target = gridEl.querySelector(`button.zp-hm-cell[data-idx="${next}"]`);
+        if (target) target.focus();
+      });
+    }
+
+    const rangeToggle = zpEl('zpHeatmapRangeToggle');
+    if (rangeToggle) {
+      const btns = rangeToggle.querySelectorAll('.zp-capsule-btn');
+      const curD = String(ZP_STATE.heatmapDays || 180);
+      btns.forEach(btn => {
+        btn.classList.toggle('on', btn.getAttribute('data-hm-days') === curD);
+        btn.addEventListener('click', () => {
+          const d = parseInt(btn.getAttribute('data-hm-days') || '180', 10);
+          if (![90, 180, 365].includes(d) || ZP_STATE.heatmapDays === d) return;
+          ZP_STATE.heatmapDays = d;
+          try { localStorage.setItem('zp_hm_days', String(d)); } catch (err) { }
+          btns.forEach(b => b.classList.toggle('on', b === btn));
+          zpRenderHeatmap();
+        });
+      });
+    }
+
+    const metricToggle = zpEl('zpHeatmapMetricToggle');
+    if (metricToggle) {
+      const btns = metricToggle.querySelectorAll('.zp-capsule-btn');
+      const curM = ZP_STATE.heatmapMetric || 'total';
+      btns.forEach(btn => {
+        btn.classList.toggle('on', btn.getAttribute('data-hm-metric') === curM);
+        btn.addEventListener('click', () => {
+          const m = btn.getAttribute('data-hm-metric') || 'total';
+          if (ZP_STATE.heatmapMetric === m) return;
+          ZP_STATE.heatmapMetric = m;
+          try { localStorage.setItem('zp_hm_metric', m); } catch (err) { }
+          btns.forEach(b => b.classList.toggle('on', b === btn));
+          zpRenderHeatmap();
+        });
+      });
+    }
+  }
+
   // ============ 请求流 ============
   function zpRenderStream() {
     const box = zpEl('zpStream');
@@ -3761,6 +4164,7 @@
     zpRenderKpis();
     if (!state.toolsLoading) zpRenderTools();
     zpRenderBudget();
+    zpRenderHeatmap();
     zpRenderSourceChip();
   }
 
@@ -3780,6 +4184,7 @@
   // ============ 事件绑定（新仪表盘专属，DOMContentLoaded 时调一次） ============
   function zpBindEvents() {
     zpBindTools();
+    zpBindHeatmap();
     let zpResizeTimer = null;
     window.addEventListener('resize', () => {
       clearTimeout(zpResizeTimer);
@@ -9464,7 +9869,11 @@
         act5hPctEl.style.color = 'inherit';
         if (act5hBarEl) act5hBarEl.style.width = '0%';
         if (act5hBadgeEl) act5hBadgeEl.innerHTML = '--';
-        if (act5hResetEl) act5hResetEl.textContent = actTier.includes('free') ? 'Free 账号仅含周限额' : '重置时刻: --';
+        if (act5hResetEl) {
+          act5hResetEl.textContent = actTier.includes('free')
+            ? 'Free 账号仅含周限额'
+            : (actSum.gemini_weekly_pct != null ? '当前以周限额为主控，上游未返 5h' : '重置时刻: --');
+        }
       }
     }
 
@@ -9496,7 +9905,11 @@
         actWkPctEl.textContent = '--%';
         if (actWkBarEl) actWkBarEl.style.width = '0%';
         if (actWkBadgeEl) actWkBadgeEl.innerHTML = '--';
-        if (actWkResetEl) actWkResetEl.textContent = '重置日期: --';
+        if (actWkResetEl) {
+          actWkResetEl.textContent = actSum.gemini_5h_pct != null
+            ? '上游未单独下发周限额桶'
+            : '重置日期: --';
+        }
       }
     }
 
@@ -9622,10 +10035,14 @@
             ? `<span class="ag-reset-pill cooldown" title="${escapeHtml(p.quota.error || '')}"><i class="ph ph-prohibit"></i> 403 熔断冷却中</span>`
             : (isNotFetched && g5h == null
               ? '<span class="ag-reset-pill" style="opacity:0.65;"><i class="ph ph-hand-tap"></i> 点刷新按钮按需查询</span>'
-              : formatAgResetTime(q.gemini_5h_reset, q.gemini_5h_reset_epoch, g5h));
+              : (g5h == null && gWk != null
+                ? '<span class="ag-reset-pill" style="opacity:0.75;" title="上游当前仅下发周限额窗口，未单独返回 5h"><i class="ph ph-info"></i> 以周限额为主控</span>'
+                : formatAgResetTime(q.gemini_5h_reset, q.gemini_5h_reset_epoch, g5h)));
           const resetPillWk = isNotFetched && gWk == null
             ? '<span class="ag-reset-pill" style="opacity:0.65;"><i class="ph ph-minus-circle"></i> 待手动刷新</span>'
-            : formatAgResetTime(q.gemini_weekly_reset, q.gemini_weekly_reset_epoch, gWk);
+            : (gWk == null && g5h != null
+              ? '<span class="ag-reset-pill" style="opacity:0.75;" title="上游仅返回 5h 窗口（fetchAvailableModels），未在 retrieveUserQuotaSummary 下发 Gemini 周桶，无法核实周余量"><i class="ph ph-info"></i> 上游未下发周限额</span>'
+              : formatAgResetTime(q.gemini_weekly_reset, q.gemini_weekly_reset_epoch, gWk));
 
           const updateTimeStr = (p.quota && p.quota.updated_at_local) || '--:--';
 
@@ -9745,8 +10162,12 @@
           const emailDisplay = info.email && info.email !== '未知邮箱' ? info.email : (p.email || '--');
           const notesDisplay = p.notes ? escapeHtml(p.notes) : '<span style="opacity:0.4;">--</span>';
 
-          const resetPill5h = formatAgResetTime(q.gemini_5h_reset, q.gemini_5h_reset_epoch, g5h);
-          const resetPillWk = formatAgResetTime(q.gemini_weekly_reset, q.gemini_weekly_reset_epoch, gWk);
+          const resetPill5h = (g5h == null && gWk != null)
+            ? '<span class="ag-reset-pill" style="opacity:0.75;" title="上游当前仅下发周限额窗口，未单独返回 5h"><i class="ph ph-info"></i> 以周限额为主控</span>'
+            : formatAgResetTime(q.gemini_5h_reset, q.gemini_5h_reset_epoch, g5h);
+          const resetPillWk = (gWk == null && g5h != null)
+            ? '<span class="ag-reset-pill" style="opacity:0.75;" title="上游未单独下发 Gemini 周桶，无法核实周余量"><i class="ph ph-info"></i> 上游未下发周限额</span>'
+            : formatAgResetTime(q.gemini_weekly_reset, q.gemini_weekly_reset_epoch, gWk);
 
           return `
             <tr draggable="true" data-profile-id="${p.id}" style="border-bottom:1px solid rgba(255,255,255,0.04);background:${isAct ? 'rgba(56,189,248,0.04)' : 'transparent'};">
@@ -9857,6 +10278,7 @@
       const ret = await resp.json();
       if (ret.ok) {
         if (resEl) resEl.innerHTML = `<span style="color:#10b981;"><i class="ph ph-check-circle"></i> ${ret.message}</span>`;
+        if (window._resetDashboardQuotaTimer) window._resetDashboardQuotaTimer();
         fetchAntigravityStatus(false);
       } else {
         if (resEl) resEl.innerHTML = `<span style="color:#ef4444;"><i class="ph ph-warning"></i> 切换失败: ${ret.error || '未知错误'}</span>`;
