@@ -14,8 +14,29 @@ except ImportError:  # pragma: no cover
     zstandard = None
 
 
+try:
+    import _xy_native as _native
+except (ImportError, OSError):
+    _native = None
+
+
+def _fast(name, raw, *args):
+    if type(raw) is not bytes:
+        return None
+    decode = getattr(_native, name, None)
+    if decode is None:
+        return None
+    try:
+        return decode(raw, *args)
+    except (TypeError, ValueError, OverflowError, RecursionError, RuntimeError):
+        return None
+
+
 def unsnappy(src):
     """解压 Snappy 原始块。"""
+    native = _fast("public_unsnappy", src)
+    if native is not None:
+        return native
     pos = 0
     shift = 0
     ulen = 0
@@ -77,6 +98,10 @@ def _zigzag(n):
 
 
 def _decode_struct(buf, pos):
+    if type(buf) is bytes and type(pos) is int and 0 <= pos < len(buf):
+        native = _fast("public_compact_struct", buf, pos)
+        if native is not None:
+            return native
     out, fid = {}, 0
     while pos < len(buf):
         b = buf[pos]
@@ -151,6 +176,11 @@ def _decompress(raw, codec):
 
 
 def _decode_rle_hybrid(buf, bit_width, num_vals):
+    if (type(bit_width) is int and 0 < bit_width <= 32
+            and type(num_vals) is int and 0 <= num_vals <= 1_000_000):
+        native = _fast("public_rle_values", buf, bit_width, num_vals)
+        if native is not None:
+            return native
     if bit_width == 0:
         return [0] * num_vals
     out = []
@@ -179,6 +209,11 @@ def _decode_rle_hybrid(buf, bit_width, num_vals):
 
 
 def _decode_plain(buf, ptype, count):
+    if (type(ptype) is int and ptype in (0, 1, 2, 4, 5, 6)
+            and type(count) is int and 0 <= count <= 1_000_000):
+        native = _fast("public_plain_values", buf, ptype, count)
+        if native is not None:
+            return native
     vals = []
     pos = 0
     if ptype == 6:

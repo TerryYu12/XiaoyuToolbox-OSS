@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Codex rollout 文件共享索引（5 秒 TTL，纯标准库，供 stats_api 与 agent_monitor 共用）。"""
+"""Codex rollout 文件共享索引（5 秒 TTL，Rust 加速可选，供 stats_api 与 agent_monitor 共用）。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,11 @@ import glob
 import os
 import threading
 import time
+
+try:
+    import _xy_native
+except (ImportError, OSError):
+    _xy_native = None
 
 
 _LOCK = threading.Lock()
@@ -18,7 +23,7 @@ def invalidate_cache() -> None:
         _CACHE.clear()
 
 
-def _scan_rollouts(sessions_dir: str, archived_dir: str | None, include_archived: bool) -> list[tuple[str, float, int]]:
+def _scan_rollouts_python(sessions_dir: str, archived_dir: str | None, include_archived: bool) -> list[tuple[str, float, int]]:
     paths: list[str] = []
     if sessions_dir and os.path.isdir(sessions_dir):
         paths.extend(glob.glob(os.path.join(sessions_dir, "*", "*", "*", "rollout-*.jsonl")))
@@ -33,6 +38,25 @@ def _scan_rollouts(sessions_dir: str, archived_dir: str | None, include_archived
         except OSError:
             continue
     return entries
+
+
+def _scan_rollouts(sessions_dir: str, archived_dir: str | None, include_archived: bool) -> list[tuple[str, float, int]]:
+    native = getattr(_xy_native, "codex_rollout_entries", None)
+    roots = (sessions_dir or "", (archived_dir or "") if include_archived else "")
+    # Keep glob's spelling, drive-relative paths and patterns embedded in a
+    # custom root. The native path is used for the ordinary absolute roots.
+    if native is not None and all(
+        not root or (isinstance(root, str) and os.path.isabs(root)
+                     and os.path.normpath(root) == root and not glob.has_magic(root))
+        for root in roots
+    ):
+        try:
+            entries = native(*roots)
+        except (TypeError, UnicodeError):
+            entries = None
+        if entries is not None:
+            return entries
+    return _scan_rollouts_python(sessions_dir, archived_dir, include_archived)
 
 
 def list_rollout_entries(

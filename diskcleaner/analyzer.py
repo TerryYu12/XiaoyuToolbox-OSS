@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 import os
+from itertools import islice
 import time
 from dataclasses import dataclass, field, asdict
 from typing import Optional
@@ -82,6 +83,45 @@ def _dir_mtime(path: str) -> float:
         return os.path.getmtime(path)
     except OSError:
         return 0.0
+
+
+def _possible_files(file_iter, rules, min_size):
+    """仅加速否定预筛；所有保留行仍按原 RuleIndex 匹配并执行安全策略。"""
+    from . import scanner
+    make_filter = getattr(scanner._NATIVE, "DiskFilePrefilter", None)
+    rows = ((p, n, mt, norm(p)) for p, n, mt in file_iter if not n < min_size)
+    if make_filter is None or any(type(r) is not Rule for r in rules):
+        yield from rows
+        return
+
+    # RuleIndex 已编译这些规则。Rule.matches 对 _token 和 _prefix 都做严格
+    # 的字面量判断，因此任选一个即可安全排除；通配全匹配没有可用字面量。
+    literals = {r._token or r._prefix for r in rules if r.match_file}
+    if not literals or "" in literals:
+        yield from rows
+        return
+
+    batch_size = 512
+    prefilter = None
+    while batch := list(islice(rows, batch_size)):
+        if len(batch) < 64:
+            yield from batch
+            return
+        try:
+            if prefilter is None:
+                prefilter = make_filter(sorted(literals))
+            keep = prefilter.possible([row[3] for row in batch])
+        except (AttributeError, TypeError, ValueError, RuntimeError, OverflowError, MemoryError):
+            # 老版本/构造失败，或路径含不可编码的代理字符：整批回退，不丢行。
+            yield from batch
+            yield from rows
+            return
+        for i in keep:
+            yield batch[i]
+        # 候选密集的缓存目录：不值得对余下路径再做一趟预筛。
+        if len(keep) * 10 >= len(batch) * 9:
+            yield from rows
+            return
 
 
 def analyze(res: ScanResult, rules=None, include_files: bool = True,
@@ -173,10 +213,8 @@ def analyze(res: ScanResult, rules=None, include_files: bool = True,
             file_iter = iter(res.files)
         else:
             file_iter = _iter_files(res.root)
-        for path, size, mt in file_iter:
-            if size < min_size:
-                continue
-            matched = index.match(norm(path), False, mt, now)
+        for path, size, mt, np in _possible_files(file_iter, rules, min_size):
+            matched = index.match(np, False, mt, now)
             if not matched:
                 continue
             # 保护区：区域内只放行显式豁免的规则
@@ -194,7 +232,7 @@ def analyze(res: ScanResult, rules=None, include_files: bool = True,
             matched.sort(key=lambda r: -risk_order.get(r.risk, 1))
             r = matched[0]
             # 如果该文件已被某个目录候选覆盖（整目录删），跳过单列
-            if dirset_norm and _ancestor_in_set(norm(path), dirset_norm):
+            if dirset_norm and _ancestor_in_set(np, dirset_norm):
                 continue
             c = Candidate(
                 path=path, size=size, is_dir=False, mtime=mt,

@@ -17,7 +17,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Dict, List, Tuple
 
-from .scanner import human, is_reparse
+from .scanner import human, is_reparse, _NATIVE
 from .profiler import OriginInspector
 
 # 内存缓存：path -> (timestamp, data_dict)
@@ -48,6 +48,12 @@ def _fast_dir_stats(path: str) -> Tuple[int, int, int, float]:
     cached = _DIR_STATS_CACHE.get(norm_p)
     if cached and (now - cached[0] < _DIR_CACHE_TTL):
         return cached[1]
+
+    if _NATIVE is not None:
+        s, fc, dc, latest, _ = _NATIVE.walk_dir_fast(norm_p, 0, False)
+        res = (s, fc, dc, latest)
+        _DIR_STATS_CACHE[norm_p] = (now, res)
+        return res
 
     total_size = 0
     total_files = 0
@@ -80,6 +86,83 @@ def _fast_dir_stats(path: str) -> Tuple[int, int, int, float]:
     res = (total_size, total_files, total_dirs, latest_mtime)
     _DIR_STATS_CACHE[norm_p] = (now, res)
     return res
+
+
+def _direct_entries(path: str, min_size: int):
+    """Return dirs, visible files, and totals (including folded small files)."""
+    native = getattr(_NATIVE, "treemap_entries", None)
+    if native is not None:
+        try:
+            result = native(path, min_size)
+        except (TypeError, UnicodeError, OverflowError):
+            result = None
+        if result is not None:
+            dirs, files, total_size, total_files, tiny_size, tiny_files = result
+            return ([os.path.join(path, name) for name in dirs],
+                    [(os.path.join(path, name), name, size) for name, size in files],
+                    total_size, total_files, tiny_size, tiny_files)
+
+    # Preserve os.scandir's original errors and reparse handling on fallback.
+    with os.scandir(path) as it:
+        entries = list(it)
+    dirs, files = [], []
+    total_size = total_files = tiny_size = tiny_files = 0
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                if not is_reparse(entry.path):
+                    dirs.append(entry.path)
+            elif entry.is_file(follow_symlinks=False):
+                size = entry.stat(follow_symlinks=False).st_size
+                total_size += size
+                total_files += 1
+                if size >= min_size:
+                    files.append((entry.path, entry.name, size))
+                else:
+                    tiny_size += size
+                    tiny_files += 1
+        except OSError:
+            pass
+    return dirs, files, total_size, total_files, tiny_size, tiny_files
+
+
+def _child_dir_stats(dirs):
+    """Reuse cached dirs and batch cold subtree metadata via one native call."""
+    if not dirs:
+        return {}
+    batch = getattr(_NATIVE, "walk_dir_stats_batch", None)
+    if batch is not None:
+        now = time.time()
+        results, pending = {}, []
+        for path in dirs:
+            norm = os.path.normpath(path)
+            cached = _DIR_STATS_CACHE.get(norm)
+            if cached and now - cached[0] < _DIR_CACHE_TTL:
+                results[path] = cached[1]
+            else:
+                pending.append((path, norm))
+        if not pending:
+            return results
+        try:
+            values = batch([norm for _, norm in pending])
+        except (TypeError, UnicodeError, OverflowError):
+            pass
+        else:
+            for (path, norm), value in zip(pending, values):
+                _DIR_STATS_CACHE[norm] = (now, value)
+                results[path] = value
+            return results
+
+    # Old extension and pure-Python builds retain the existing threaded scan.
+    results = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(dirs))) as pool:
+        futures = {pool.submit(_fast_dir_stats, path): path for path in dirs}
+        for future, path in futures.items():
+            try:
+                results[path] = future.result()
+            except Exception:
+                results[path] = (0, 0, 0, 0.0)
+    return results
 
 
 def classify_item(path: str, is_dir: bool, name: str) -> Tuple[str, str, str]:
@@ -184,9 +267,11 @@ def get_spacesniffer_tree(target_path: str, max_depth: int = 2,
         _CACHE[cache_key] = (now, res)
         return res
 
-    # 目录处理：读取直属子项
+    # 读取直属项，先折叠小文件，避免为不可见项构建树图节点。
     try:
-        entries = list(os.scandir(norm_target))
+        dirs_to_calc, files_info, file_size, file_count, tiny_size, tiny_count = (
+            _direct_entries(norm_target, min_size)
+        )
     except (PermissionError, OSError) as ex:
         res = {
             "path": norm_target,
@@ -207,42 +292,21 @@ def get_spacesniffer_tree(target_path: str, max_depth: int = 2,
         }
         return res
 
-    dirs_to_calc = []
-    files_info = []
-
-    for e in entries:
-        try:
-            p = e.path
-            if e.is_dir(follow_symlinks=False):
-                if not is_reparse(p):
-                    dirs_to_calc.append(p)
-            elif e.is_file(follow_symlinks=False):
-                st = e.stat(follow_symlinks=False)
-                files_info.append((p, e.name, st.st_size, st.st_mtime))
-        except OSError:
-            pass
-
-    # 并行多线程计算子目录尺寸（8 线程极速聚合）
-    dir_results: Dict[str, Tuple[int, int, int, float]] = {}
-    if dirs_to_calc:
-        with ThreadPoolExecutor(max_workers=min(8, len(dirs_to_calc))) as pool:
-            futures = {pool.submit(_fast_dir_stats, d): d for d in dirs_to_calc}
-            for fut in futures:
-                d = futures[fut]
-                try:
-                    dir_results[d] = fut.result()
-                except Exception:
-                    dir_results[d] = (0, 0, 0, 0.0)
+    dir_results = _child_dir_stats(dirs_to_calc)
 
     # 构建第 1 层孩子节点
     raw_children = []
-    total_tree_size = sum(sz for _, _, sz, _ in files_info) + sum(r[0] for r in dir_results.values())
-    total_tree_files = len(files_info) + sum(r[1] for r in dir_results.values())
+    total_tree_size = file_size + sum(r[0] for r in dir_results.values())
+    total_tree_files = file_count + sum(r[1] for r in dir_results.values())
     total_tree_dirs = len(dirs_to_calc) + sum(r[2] for r in dir_results.values())
 
     # 组装目录项
     for d in dirs_to_calc:
         sz, nfiles, ndirs, mt = dir_results.get(d, (0, 0, 0, 0.0))
+        if not sz >= min_size:
+            tiny_size += sz
+            tiny_count += nfiles or 1
+            continue
         d_name = os.path.basename(d)
         cat, cat_name, color = classify_item(d, True, d_name)
         d_proj = inspector.probe_project_owner(d)
@@ -270,7 +334,7 @@ def get_spacesniffer_tree(target_path: str, max_depth: int = 2,
         })
 
     # 组装文件项
-    for p, fname, sz, mt in files_info:
+    for p, fname, sz in files_info:
         cat, cat_name, color = classify_item(p, False, fname)
         raw_children.append({
             "path": p,
@@ -291,18 +355,9 @@ def get_spacesniffer_tree(target_path: str, max_depth: int = 2,
     # 按体积排序
     raw_children.sort(key=lambda c: -c["size"])
 
-    # 过滤与合并小项：小于 min_size 的聚合为「其他小文件/小目录」
-    filtered_children = []
-    tiny_size = 0
-    tiny_count = 0
-
-    for c in raw_children:
-        if c["size"] >= min_size:
-            c["percent"] = round(c["size"] / total_tree_size * 100, 1) if total_tree_size > 0 else 0
-            filtered_children.append(c)
-        else:
-            tiny_size += c["size"]
-            tiny_count += (c["file_count"] or 1)
+    filtered_children = raw_children
+    for child in filtered_children:
+        child["percent"] = round(child["size"] / total_tree_size * 100, 1) if total_tree_size > 0 else 0
 
     if tiny_size > 0:
         filtered_children.append({

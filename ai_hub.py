@@ -341,7 +341,7 @@ def load_ai_rankings(category="overall"):
     能力榜（cap_*）没有内置快照——缓存缺失时返回空榜 + 明说原因，
     而不是静默拿 overall 快照顶替，否则用户会看到一张牌子对不上的表。
     """
-    live = _load_rankings_cache()
+    live = _load_rankings_view(category)
     source_categories = {
         "arena": [{"id": key, "name": value.get("subnav_name") or value.get("name") or key}
                   for key, value in live.items() if key.startswith("arena__")],
@@ -441,9 +441,15 @@ def load_ai_rankings(category="overall"):
         category = "overall"
     if category in live and live[category].get("items"):
         data = live[category]
-    else:
-        data = dict(RANKINGS_DATA.get(category) or RANKINGS_DATA["overall"])
+    elif category in RANKINGS_DATA:
+        # A snapshot is only valid for its own board. Unknown IDs were resolved above.
+        data = dict(RANKINGS_DATA[category])
         data.setdefault("source", "snapshot")
+    else:
+        # An existing empty source still owns its title, timestamp and navigation.
+        data = dict(live[category], items=[])
+        data.setdefault("name", category)
+        data.setdefault("source", "live")
     return {
         "status": "ok",
         "category": category,
@@ -502,12 +508,68 @@ def _capability_dimensions():
 def _load_rankings_cache():
     try:
         with open(RANKINGS_CACHE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f).get("rankings", {})
+            candidate = json.load(f).get("rankings", {})
+            if not isinstance(candidate, dict):
+                return {}
+            # Ignore malformed boards without hiding their valid siblings.
+            return {key: board for key, board in candidate.items()
+                    if isinstance(board, dict)}
     except Exception:
         return {}
 
 
+try:
+    from _xy_native import rankings_cache_projection as _rankings_projection
+except (ImportError, OSError):
+    _rankings_projection = None
+
+
+def _load_rankings_view(category):
+    """Keep complete rows for reachable aliases; metadata for all other boards."""
+    if _rankings_projection is not None and type(category) is str:
+        try:
+            wanted = {category, "overall"}
+            wanted.update({
+                "arena": ("arena__text__overall",),
+                "livebench": ("livebench__overall",),
+                "capability": ("cap_frontiercode", "cap_briefcase", "cap_gdpval"),
+                "vals": (ai_code_rankings.VALS_DEFAULT_BOARD,),
+                "seal": (ai_code_rankings.SEAL_DEFAULT_BOARD,),
+            }.get(category, ()))
+            media = MEDIA_PARENT_ALIASES.get(category, category)
+            wanted.update((media, MEDIA_ARENA_ALIASES.get(media, media)))
+            view = _rankings_projection(RANKINGS_CACHE_FILE.read_bytes(), sorted(wanted))
+            if view is not None:
+                decoded = json.loads(view)
+                if isinstance(decoded, dict):
+                    return decoded
+        except Exception:  # Optional extension errors must leave the original loader available.
+            pass
+    return _load_rankings_cache()
+
+
 # ================================================== 3. 模型对比目录
+try:
+    from _xy_native import model_catalog_page as _native_model_page
+except (ImportError, OSError):
+    _native_model_page = None
+
+
+def _project_model_page(raw, source, board, q, limit, empty_dims):
+    if _native_model_page is None or type(q) is not str or type(board) is not str:
+        return None
+    try:
+        part = _native_model_page(raw, source, board, q.lower().strip(), limit)
+        if part is None:
+            return None
+        page = json.loads(part)
+        page["dimensions"] = page["dimensions"] or empty_dims
+        page["board_options"] = page["board_options"] or []
+        return {"status": "ok", "source": source, **page}
+    except Exception:  # An optional extension must not hide a readable cache.
+        return None
+
+
 def load_ai_models(q="", limit=300, source="aa", board="text"):
     """按数据库读取模型对比目录；旧版单目录缓存继续视为 AA 来源。"""
     if source not in ("aa", "arena", "livebench", "vals"):
@@ -520,8 +582,17 @@ def load_ai_models(q="", limit=300, source="aa", board="text"):
     if not MODELS_CACHE_FILE.exists():
         return empty
     try:
-        with open(MODELS_CACHE_FILE, "r", encoding="utf-8") as f:
-            cached = json.load(f)
+        with open(MODELS_CACHE_FILE, "rb") as f:
+            raw = f.read()
+        if _native_model_page is not None and type(limit) in (str, int):
+            try:
+                native_limit = max(1, min(int(limit), 5000))
+            except ValueError:
+                native_limit = 300
+            page = _project_model_page(raw, source, board, q, native_limit, empty_dims)
+            if page is not None:
+                return page
+        cached = json.loads(raw.decode("utf-8"))
     except Exception:
         return empty
     sources = cached.get("sources") if isinstance(cached, dict) else None

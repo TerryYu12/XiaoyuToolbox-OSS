@@ -11,6 +11,11 @@ import hashlib
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 
+try:
+    import _xy_native as _NATIVE
+except Exception:
+    _NATIVE = None
+
 # Windows reparse 检测
 try:
     _ISJUNCTION = os.path.isjunction  # py3.12+
@@ -82,38 +87,8 @@ def _cache_path(root: str) -> str:
     return os.path.join(base, f"scan-{h}.json")
 
 
-def scan(root: str, use_cache: bool = False, max_age_sec: int = 3600,
-         progress=None, collect_min_size: int = 1024) -> ScanResult:
-    """遍历 root，聚合每个目录的子树大小。
-
-    Args:
-        root: 起始目录
-        use_cache: 若为 True 且缓存未过期，直接返回缓存
-        max_age_sec: 缓存有效期
-        progress: 可选回调 progress(current_dir, files_seen)
-        collect_min_size: 顺带收集 >= 此大小的文件清单（供文件级规则匹配，省二次走树）
-    """
-    root = os.path.abspath(root)
-    cache_file = _cache_path(root)
-
-    if use_cache and os.path.exists(cache_file):
-        age = time.time() - os.path.getmtime(cache_file)
-        if age < max_age_sec:
-            try:
-                with open(cache_file, encoding="utf-8") as f:
-                    data = json.load(f)
-                res = ScanResult(
-                    root=data["root"], elapsed=data["elapsed"],
-                    total_size=data["total_size"], nfiles=data["nfiles"],
-                    ndirs=data["ndirs"], errors=data.get("errors", []),
-                    aggregated=data["aggregated"],
-                    collect_min_size=collect_min_size,
-                )
-                res._from_cache = True
-                return res
-            except (json.JSONDecodeError, KeyError):
-                pass
-
+def _scan_py(root: str, collect_min_size: int = 1024, progress=None) -> ScanResult:
+    """纯 Python 目录遍历与聚合回退实现。"""
     own: dict = {}      # path -> own_size
     nfiles_map: dict = {}
     mtime_map: dict = {}
@@ -174,7 +149,7 @@ def scan(root: str, use_cache: bool = False, max_age_sec: int = 3600,
         if parent and parent in aggregated:
             aggregated[parent] += aggregated[d]
 
-    res = ScanResult(
+    return ScanResult(
         root=root,
         elapsed=time.time() - t0,
         total_size=aggregated.get(root, sum(own.values())),
@@ -189,14 +164,79 @@ def scan(root: str, use_cache: bool = False, max_age_sec: int = 3600,
         files_complete=True,
     )
 
+
+def scan(root: str, use_cache: bool = False, max_age_sec: int = 3600,
+         progress=None, collect_min_size: int = 1024) -> ScanResult:
+    """遍历 root，聚合每个目录的子树大小。
+
+    Args:
+        root: 起始目录
+        use_cache: 若为 True 且缓存未过期，直接返回缓存
+        max_age_sec: 缓存有效期
+        progress: 可选回调 progress(current_dir, files_seen)
+        collect_min_size: 顺带收集 >= 此大小的文件清单（供文件级规则匹配，省二次走树）
+    """
+    root = os.path.abspath(root)
+    cache_file = _cache_path(root)
+
+    if use_cache and os.path.exists(cache_file):
+        age = time.time() - os.path.getmtime(cache_file)
+        if age < max_age_sec:
+            try:
+                with open(cache_file, encoding="utf-8") as f:
+                    data = json.load(f)
+                res = ScanResult(
+                    root=data["root"], elapsed=data["elapsed"],
+                    total_size=data["total_size"], nfiles=data["nfiles"],
+                    ndirs=data["ndirs"], errors=data.get("errors", []),
+                    aggregated=data["aggregated"],
+                    collect_min_size=collect_min_size,
+                )
+                res._from_cache = True
+                return res
+            except (json.JSONDecodeError, KeyError):
+                pass
+
+    if _NATIVE is not None:
+        t0 = time.time()
+        if progress:
+            try:
+                progress(root, 0)
+            except Exception:
+                pass
+        total_size, nfiles, ndirs, errors, reparse, own, aggregated, big_files = (
+            _NATIVE.scan_tree(root, int(collect_min_size))
+        )
+        if progress:
+            try:
+                progress(root, nfiles)
+            except Exception:
+                pass
+        res = ScanResult(
+            root=root,
+            elapsed=time.time() - t0,
+            total_size=total_size,
+            nfiles=nfiles,
+            ndirs=ndirs,
+            errors=errors,
+            reparse_skipped=reparse,
+            stats=own,
+            aggregated=aggregated,
+            files=big_files,
+            collect_min_size=collect_min_size,
+            files_complete=True,
+        )
+    else:
+        res = _scan_py(root, collect_min_size=collect_min_size, progress=progress)
+
     # 写缓存
     try:
         with open(cache_file, "w", encoding="utf-8") as f:
             json.dump({
                 "root": res.root, "elapsed": res.elapsed,
                 "total_size": res.total_size, "nfiles": res.nfiles,
-                "ndirs": res.ndirs, "errors": errors[:50],
-                "aggregated": {k: v for k, v in aggregated.items()},
+                "ndirs": res.ndirs, "errors": res.errors[:50],
+                "aggregated": {k: v for k, v in res.aggregated.items()},
             }, f, ensure_ascii=False)
     except OSError:
         pass
@@ -205,11 +245,9 @@ def scan(root: str, use_cache: bool = False, max_age_sec: int = 3600,
     return res
 
 
-def _fast_walk_dir(target: str, collect_min_size: int = 0,
-                    big_files: Optional[list] = None) -> tuple[int, int, int, float]:
-    """使用 os.scandir 快速遍历目录（避免 os.walk 逐文件 stat 的系统调用损耗，提速 6 倍）。
-    返回 (total_size, nfiles, ndirs, latest_mtime)。
-    """
+def _fast_walk_dir_py(target: str, collect_min_size: int = 0,
+                       big_files: Optional[list] = None) -> tuple[int, int, int, float]:
+    """纯 Python scandir 目录遍历回退实现。"""
     s = 0
     files_count = 0
     dirs_count = 0
@@ -240,6 +278,21 @@ def _fast_walk_dir(target: str, collect_min_size: int = 0,
         except OSError:
             pass
     return s, files_count, dirs_count, latest
+
+
+def _fast_walk_dir(target: str, collect_min_size: int = 0,
+                    big_files: Optional[list] = None) -> tuple[int, int, int, float]:
+    """使用 Rust 原生并行遍历或 os.scandir 快速遍历目录。
+    返回 (total_size, nfiles, ndirs, latest_mtime)。
+    """
+    if _NATIVE is not None:
+        s, fc, dc, latest, collected = _NATIVE.walk_dir_fast(
+            target, int(collect_min_size), big_files is not None
+        )
+        if big_files is not None and collected:
+            big_files.extend(collected)
+        return s, fc, dc, latest
+    return _fast_walk_dir_py(target, collect_min_size=collect_min_size, big_files=big_files)
 
 
 def targeted_scan(root: str, rules=None, progress=None,
@@ -289,7 +342,36 @@ def targeted_scan(root: str, rules=None, progress=None,
     dirs_total = 0
     errors: list = []
 
-    # 3. 靶向遍历（采用 scandir 高速遍历）
+    # 3. 靶向遍历（优先走 Rust 并行批处理，否则退回 Python scandir）
+    if _NATIVE is not None and found_targets:
+        if progress:
+            try:
+                progress(root, 0)
+            except Exception:
+                pass
+        total_size, files_total, dirs_total, errors, own, aggregated, big_files = (
+            _NATIVE.walk_targets_batch(found_targets, int(collect_min_size))
+        )
+        if progress:
+            try:
+                progress(root, files_total)
+            except Exception:
+                pass
+        return ScanResult(
+            root=root,
+            elapsed=time.time() - t0,
+            total_size=aggregated.get(root, total_size),
+            nfiles=files_total,
+            ndirs=dirs_total,
+            errors=errors,
+            reparse_skipped=[],
+            stats=own,
+            aggregated=aggregated,
+            files=big_files,
+            collect_min_size=collect_min_size,
+            files_complete=True,
+        )
+
     for idx, (target, children_only) in enumerate(found_targets):
         if progress and idx % 5 == 0:
             try:
@@ -380,8 +462,8 @@ def top_dirs(res: ScanResult, n: int = 60, min_size: int = 50 * 2**20,
     return items[:n]
 
 
-def top_files(root: str, n: int = 80, min_size: int = 20 * 2**20) -> list:
-    """返回最大的 n 个文件。"""
+def _top_files_py(root: str, n: int = 80, min_size: int = 20 * 2**20) -> list:
+    """纯 Python 最大文件扫描回退实现。"""
     files = []
     stack = [root]
     while stack:
@@ -404,6 +486,13 @@ def top_files(root: str, n: int = 80, min_size: int = 20 * 2**20) -> list:
             pass
     files.sort(reverse=True)
     return files[:n]
+
+
+def top_files(root: str, n: int = 80, min_size: int = 20 * 2**20) -> list:
+    """返回最大的 n 个文件。"""
+    if _NATIVE is not None:
+        return _NATIVE.top_files_scan(root, int(n), int(min_size))
+    return _top_files_py(root, n=n, min_size=min_size)
 
 
 def human(n: float) -> str:
