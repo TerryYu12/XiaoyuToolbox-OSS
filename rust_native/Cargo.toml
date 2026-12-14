@@ -8,6 +8,8 @@ name = "_xy_native"
 crate-type = ["cdylib"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+memchr = "2.7"
 aho-corasick = "1.1"
 rayon = "1.10"
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py311"] }

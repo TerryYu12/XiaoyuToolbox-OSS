@@ -6,6 +6,8 @@ __pycache__/
 # 构建产物
 build/
 dist/
+rust_native/target/
+*.pyd
 
 # 运行数据（工具箱运行时生成，绝不入库）
 config.json

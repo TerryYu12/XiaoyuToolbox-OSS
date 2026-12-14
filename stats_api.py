@@ -3393,6 +3393,14 @@ _WARM = {"started": False}
 
 def _claude_native_parse(path):
     """解析单个 jsonl，返回逐条 API 调用（含去重键 id）。"""
+    # Native None means exact replay by the existing Python parser, not no rows.
+    try:
+        from _xy_native import parse_claude_native_file_guarded
+        native_rows = parse_claude_native_file_guarded(os.fspath(path))
+    except (ImportError, OSError, TypeError, ValueError, RuntimeError, OverflowError):
+        native_rows = None
+    if native_rows is not None:
+        return native_rows
     per = []
     try:
         # 二进制读 + bytes 子串预筛：406MB 全量重扫比文本模式快约 40%
