@@ -128,6 +128,41 @@ class TestCodexStats(unittest.TestCase):
             tool = stats_api.codex_stats(1000)
         self.assertFalse(tool["available"])
 
+    def test_rollout_index_include_zst_and_stem_dedup(self):
+        import os
+        import shutil
+        import tempfile
+        import codex_rollout_index
+
+        tmp = tempfile.mkdtemp(prefix="xy_codex_idx_")
+        try:
+            day_dir = os.path.join(tmp, "sessions", "2026", "12", "01")
+            arch_dir = os.path.join(tmp, "archived_sessions")
+            os.makedirs(day_dir, exist_ok=True)
+            os.makedirs(arch_dir, exist_ok=True)
+
+            p_plain = os.path.join(day_dir, "rollout-2026-12-01T00-00-00-a.jsonl")
+            p_dup_zst = p_plain + ".zst"
+            p_only_zst = os.path.join(day_dir, "rollout-2026-12-01T00-00-00-b.jsonl.zst")
+            p_arch_zst = os.path.join(arch_dir, "rollout-2026-12-01T00-00-00-c.jsonl.zst")
+            for fp in (p_plain, p_dup_zst, p_only_zst, p_arch_zst):
+                with open(fp, "wb") as fh:
+                    fh.write(b"{}\n")
+
+            codex_rollout_index.invalidate_cache()
+            plain_only = codex_rollout_index.list_rollout_paths(
+                os.path.join(tmp, "sessions"), arch_dir, include_archived=True, include_zst=False, ttl=0
+            )
+            self.assertEqual(plain_only, [p_plain])
+
+            with_zst = codex_rollout_index.list_rollout_paths(
+                os.path.join(tmp, "sessions"), arch_dir, include_archived=True, include_zst=True, ttl=0
+            )
+            self.assertEqual(set(with_zst), {p_plain, p_only_zst, p_arch_zst})
+        finally:
+            codex_rollout_index.invalidate_cache()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

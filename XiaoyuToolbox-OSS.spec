@@ -76,10 +76,12 @@ winrt_wrappers = [
     'winrt.windows.storage.streams',
 ]
 
+native_binaries = [('_xy_native.pyd', '.')] if os.path.isfile('_xy_native.pyd') else []
+
 a = Analysis(
     ['toolbox_main.py'],
     pathex=[],
-    binaries=[],
+    binaries=native_binaries,
     datas=webui_datas,
     hiddenimports=[
         'tkinter',
@@ -89,6 +91,7 @@ a = Analysis(
         'winrt._winrt_windows_graphics_imaging',
         'winrt._winrt_windows_storage_streams',
         'winrt._winrt_windows_foundation',
+        '_xy_native',
         'ocr', 'popup', 'selection', 'tray_icon',
         'translate_backend', 'stats_server', 'stats_api',
         'ai_hub', 'ai_media_rankings', 'ai_code_rankings', 'hf_parquet',
@@ -108,7 +111,7 @@ a = Analysis(
         'win32crypt', 'cryptography',
         'cryptography.hazmat.primitives.ciphers.aead',
         'urllib.request', 'sqlite3', 'psutil',
-        'zstandard',            # 仪表盘 DSH 来源解 zstd 会话文件（stats_api 延迟 import）
+        'zstandard',            # 仪表盘 DSH 多帧 zstd 与 Codex .jsonl.zst 回退解压（stats_api 延迟 import）
         'diskcleaner', 'diskcleaner.api', 'diskcleaner.cli',
         'diskcleaner.scanner', 'diskcleaner.analyzer', 'diskcleaner.rules',
         'diskcleaner.cleaner', 'diskcleaner.winapp2', 'diskcleaner.perm',

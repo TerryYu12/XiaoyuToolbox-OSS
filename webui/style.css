@@ -2078,6 +2078,203 @@ body.light.theme-slate ::-webkit-scrollbar-thumb { background: rgba(35,48,66,.18
 body.light.theme-sepia .qc-ldot, body.light.theme-slate .qc-ldot { background: #d6dae6; }
 body.light.theme-sepia .qc-ldot.on, body.light.theme-slate .qc-ldot.on { background: var(--ok); }
 
+/* ---- 方案 C：暖炭终端 · Warp（仅 body.theme-warp 生效，其余主题与布局零干扰）---- */
+body.theme-warp {
+  color-scheme: dark;
+  --bg: #2b2622;
+  --s1: #383330;
+  --s2: #231f1b;
+  --s3: #413b37;
+  --hair: #3f3a36;
+  --glow: none;
+  --tx: #f7f5f0;
+  --tx2: #c9c0ad;
+  --tx3: #aea69c;
+  --acc: #f7f5f0;
+  --acc-soft: rgba(247,245,240,.11);
+  --acc-tx: #f7f5f0;
+  --ok: #88b892;
+  --ok-soft: rgba(136,184,146,.14);
+  --warn: #d8a962;
+  --err: #d87c72;
+  --cyan: #c9c0ad;
+  --text-muted: #aea69c;
+  --text-secondary: #c9c0ad;
+  --text-primary: #f7f5f0;
+  --color-error: #d87c72;
+  --color-warning: #d8a962;
+  --color-success: #88b892;
+  --accent-cyan: #c9c0ad;
+  --accent-primary: #dad2c1;
+}
+body.theme-warp ::-webkit-scrollbar-thumb { background: #534c46; border-radius: 3px; }
+body.theme-warp .topbar,
+body.theme-warp .rail { background: var(--s2); border-color: var(--hair); }
+body.theme-warp .rail-search { background: var(--s1); border-color: var(--hair); border-radius: 3px; }
+body.theme-warp .nav-item { border-radius: 3px; }
+body.theme-warp .nav-item:hover { background: var(--s1); }
+body.theme-warp .nav-item.on { background: var(--s1); color: var(--tx); box-shadow: inset 0 0 0 1px #534c46; }
+body.theme-warp .nav-item.on i { color: var(--tx); }
+body.theme-warp .ver-tag { background: var(--s1); color: var(--tx2); border-color: var(--hair); border-radius: 3px; }
+body.theme-warp .port-tag,
+body.theme-warp .topbar .icon-btn,
+body.theme-warp .rail-tgl,
+body.theme-warp .source-badge,
+body.theme-warp .rail-foot kbd { border-radius: 3px; }
+body.theme-warp .accent-sw button.indigo { opacity: .45; }
+
+/* 卡片与紧凑倒角体系（保留 --xy-card-opacity 透明度兼容） */
+body.theme-warp .card,
+body.theme-warp .qc-card,
+body.theme-warp .hud-proxy-telemetry-card,
+body.theme-warp .ag-console,
+body.theme-warp .ag-account-card,
+body.theme-warp .ag-card-quota-box,
+body.theme-warp .ci-box,
+body.theme-warp .ci-report,
+body.theme-warp .ci-quality-item,
+body.theme-warp .cleaner-drive-card,
+body.theme-warp .cleaner-card,
+body.theme-warp .cleaner-drivesumm,
+body.theme-warp .cleaner-status-box,
+body.theme-warp .cleaner-table-wrap,
+body.theme-warp .hud-modal-card,
+body.theme-warp .clip-item,
+body.theme-warp .theme-card { border-radius: 6px; box-shadow: none; border-color: var(--hair); }
+
+body.theme-warp .btn-main,
+body.theme-warp .btn-hud-primary,
+body.theme-warp .btn-primary,
+body.theme-warp .btn-hud-switch,
+body.theme-warp .btn-ghost,
+body.theme-warp .btn-hud-secondary,
+body.theme-warp .hud-input,
+body.theme-warp select.ctl,
+body.theme-warp .hud-badge,
+body.theme-warp .tag,
+body.theme-warp .tab,
+body.theme-warp .rank-tab-btn,
+body.theme-warp .cn-chip,
+body.theme-warp .cap-dim-chip,
+body.theme-warp .appr-seg button,
+body.theme-warp .ag-view-toggle,
+body.theme-warp .ag-view-btn,
+body.theme-warp .a6-badge { border-radius: 3px; }
+
+body.theme-warp .hud-progress-bar-bg,
+body.theme-warp .hud-progress-bar-fill,
+body.theme-warp .ag-quota-bar-bg,
+body.theme-warp .ag-quota-bar-fill,
+body.theme-warp .cleaner-drive-bar,
+body.theme-warp .cleaner-drive-fill,
+body.theme-warp .quota-meter-bar,
+body.theme-warp .quota-meter-fill,
+body.theme-warp .cn-progress-fill { border-radius: 2px; }
+
+/* 象牙白主按钮与暖炭副按钮 */
+body.theme-warp .btn-main,
+body.theme-warp .btn-hud-primary,
+body.theme-warp .btn-primary,
+body.theme-warp .btn-hud-switch {
+  background: var(--tx); color: var(--bg); font-weight: 600; border: 1px solid var(--tx);
+}
+body.theme-warp .btn-main:hover,
+body.theme-warp .btn-hud-primary:hover,
+body.theme-warp .btn-primary:hover,
+body.theme-warp .btn-hud-switch:hover { background: #e7e2d8; filter: none; }
+
+body.theme-warp .btn-ghost,
+body.theme-warp .btn-hud-secondary { background: var(--s1); color: #dad2c1; border: 1px solid var(--hair); }
+body.theme-warp .btn-ghost:hover,
+body.theme-warp .btn-hud-secondary:hover { background: var(--s3); color: var(--tx); border-color: #534c46; }
+
+body.theme-warp .rank-tab-btn.active,
+body.theme-warp .tab.on,
+body.theme-warp .cn-chip.on,
+body.theme-warp .cap-dim-chip.active,
+body.theme-warp .appr-seg button.on {
+  background: var(--tx); color: var(--bg); border-color: var(--tx); font-weight: 600;
+}
+body.theme-warp .theme-card { background: var(--s2); }
+body.theme-warp .theme-card.on { border-color: var(--tx); box-shadow: 0 0 0 1px var(--tx); background: var(--s2); color: var(--tx); }
+body.theme-warp .hud-toggle input:checked + .toggle-slider { background: var(--tx); }
+body.theme-warp .hud-toggle input:checked + .toggle-slider::after { background: var(--bg); }
+
+/* 内凹表头与等宽数字 */
+body.theme-warp .qc-head,
+body.theme-warp .hud-table th,
+body.theme-warp .compact-table th,
+body.theme-warp .model-table th,
+body.theme-warp .qc-live-table th,
+body.theme-warp .cleaner-table th { background: var(--s2); font-family: var(--font-mono); color: var(--tx3); }
+body.theme-warp .qc-foot,
+body.theme-warp .qc-chain,
+body.theme-warp .qc-circuit-strip { background: var(--s2); }
+
+body.theme-warp .ag-quota-pct,
+body.theme-warp .credit-num-val,
+body.theme-warp .ci-ip-val,
+body.theme-warp .cleaner-card .num,
+body.theme-warp .cc-totals-value,
+body.theme-warp td.r,
+body.theme-warp .qc-live-table .r { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+/* Antigravity 专区 · Warp 单行遥测条 + 内凹终端块 */
+body.theme-warp .ag-console {
+  background: color-mix(in srgb, var(--s1) var(--xy-card-opacity), transparent);
+  border: 1px solid var(--hair); padding: 0; overflow: hidden;
+}
+body.theme-warp .ag-console .telemetry-header { background: var(--s2); padding: 10px 15px; border-bottom: 1px solid var(--hair); }
+body.theme-warp .ag-console .qc-tiles { gap: 0; margin-top: 0; }
+body.theme-warp .ag-console .qc-tile {
+  background: transparent; border: none; border-right: 1px solid var(--hair);
+  border-radius: 0; padding: 12px 14px;
+}
+body.theme-warp .ag-console .qc-tile:last-child { border-right: none; }
+body.theme-warp #agActiveEmail { color: var(--tx) !important; font-family: var(--font-mono); }
+body.theme-warp #agActive5hBar { background: var(--ok) !important; }
+body.theme-warp #agActiveWeeklyBar { background: var(--tx2) !important; }
+body.theme-warp #agPoolReadyBar { background: var(--warn) !important; }
+body.theme-warp #pgAntigravity .qc-head i,
+body.theme-warp #pgAntigravity .ag-relay-card i { color: var(--tx2) !important; }
+body.theme-warp .ag-account-card { background: var(--s1); border-radius: 4px; box-shadow: none; }
+body.theme-warp .ag-account-card:hover { transform: none; border-color: #534c46; box-shadow: none; }
+body.theme-warp .ag-account-card.is-active { background: var(--s2); border-color: var(--tx); box-shadow: none; }
+body.theme-warp .ag-account-card.is-active .ag-card-id-badge,
+body.theme-warp .ag-badge.active { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+body.theme-warp .ag-account-card.is-active .btn-switch { background: var(--s1); color: var(--tx3); border: 1px solid var(--hair); }
+body.theme-warp .ag-card-quota-box { background: var(--s2); border-radius: 4px; }
+body.theme-warp .ag-relay-card > div:nth-child(2) > div {
+  background: var(--s2) !important; border: 1px solid var(--hair) !important;
+  border-radius: 6px !important; box-shadow: none !important;
+}
+body.theme-warp #agPromptText1,
+body.theme-warp #agPromptText2 {
+  background: var(--bg) !important; border: 1px solid var(--hair) !important;
+  border-radius: 4px !important; font-family: var(--font-mono); color: #dad2c1 !important;
+}
+
+/* 节点检测 & 磁盘清理 Warp 质感 */
+body.theme-warp .ci-box { background: var(--s2); border-color: var(--hair); }
+body.theme-warp .ci-report { background: var(--bg); border-color: var(--hair); }
+body.theme-warp .ci-tag { background: var(--s3); color: #dad2c1; }
+body.theme-warp .ci-tag-ok { background: var(--ok-soft); color: var(--ok); }
+body.theme-warp .cleaner-drive-card { background: var(--s1); border-radius: 4px; }
+body.theme-warp .cleaner-drive-card.selected { background: var(--s2); border-color: var(--tx); }
+body.theme-warp .cleaner-drive-card.selected::after { color: var(--tx); }
+body.theme-warp .cleaner-toolbar .hud-input { background: var(--s2); }
+
+/* 仪表盘保持原布局，仅补文字对比度 */
+body.theme-warp #pgDash {
+  --zp-coral: #d8a962;
+  --zp-coral-2: #c9964c;
+  --zp-coral-soft: rgba(216,169,98,.18);
+  --zp-sage: #88b892;
+}
+body.theme-warp #pgDash .zp-budget-btn,
+body.theme-warp #pgDash .zp-budget-circle,
+body.theme-warp #pgDash .zp-custom-apply { color: var(--bg); }
+
 /* A6 public marketplace monitor */
 .a6-list { display:grid; gap:6px; }
 .a6-card { padding:8px; margin-bottom:0; }

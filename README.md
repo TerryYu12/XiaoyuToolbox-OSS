@@ -209,6 +209,8 @@ set TK_LIBRARY=<你的 Python 目录>\tcl\tk8.6
 | [PyYAML](https://pyyaml.org) | Clash / Mihomo 配置文件的解析与导出 |
 | [Pillow](https://python-pillow.org) | 屏幕截图、图标与图像预处理 |
 | [send2trash](https://github.com/arsenetar/send2trash) | 磁盘清理文件安全删除（送入系统回收站） |
+| [python-zstandard](https://pypi.org/project/zstandard/) | 仪表盘 DSH 多帧 zstd 会话与 Codex `.jsonl.zst` 回退解压 |
+| [PyO3](https://pyo3.rs/) / [rayon](https://github.com/rayon-rs/rayon) / [serde](https://serde.rs/) / [memchr](https://github.com/BurntSushi/memchr) / [aho-corasick](https://github.com/BurntSushi/aho-corasick) / [chrono](https://github.com/chronotope/chrono) / [zstd-rs](https://github.com/gyscos/zstd-rs) | 可选 Rust 原生加速扩展 `_xy_native`（`rust_native/`），用于磁盘扫描、Codex rollout 索引与 `.jsonl`/`.jsonl.zst` 解析、Parquet 解码、榜单投影与 Claude 日志解析 |
 | [winsdk / pywinrt](https://github.com/doloopwhile/pywinrt) | 接入 Windows.Media.Ocr 原生离线 OCR 引擎 |
 | [winapp2](https://github.com/Mosca1337/Winapp2) | 社区驱动的垃圾清理规则库（按需下载） |
 | [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev) | 节点检测模块的适配目标 |

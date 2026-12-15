@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -847,6 +848,71 @@ class TestModelEffortConsolidation(unittest.TestCase):
             self.assertEqual(sorted(by_all.keys()), ["Gemini 4 Argon", "Gemini 4 Hydrogen"])
             self.assertEqual(by_all["Gemini 4 Argon"]["total_tokens"], 500)
             self.assertEqual(by_all["Gemini 4 Hydrogen"]["total_tokens"], 7200)
+
+
+class TestAntigravityBackgroundDiscovery(unittest.TestCase):
+    def test_dashboard_uses_local_stats_while_single_probe_runs(self):
+        started = threading.Event()
+        release = threading.Event()
+        day = time.strftime("%Y-%m-%d")
+        usage = [1, 14, 4, 2]
+        cache = {"example": {
+            "calls": 1, "input": 14, "output": 4, "cache_read": 2,
+            "byday": {day: usage}, "models": {"Gemini 4 Hydrogen": usage},
+        }}
+
+        def discover():
+            started.set()
+            if not release.wait(timeout=5):
+                raise AssertionError("dashboard waited for the probe")
+            return 12001, None
+
+        with patch.multiple(stats_api, _LS_CACHE=(0.0, None, None),
+                            ANTIGRAVITY_DB="", ANTIGRAVITY_CLI_DB="",
+                            _AG_BRAIN_DIR="", _AG_CLI_BRAIN_DIR="",
+                            _AG_MODEL_SYNC_TS=0.0), \
+             patch.object(stats_api, "_ag_load_cache", return_value=cache), \
+             patch.object(stats_api, "_discover_ls", side_effect=discover) as probe, \
+             patch.object(stats_api, "_ls_call", return_value={}) as rpc, \
+             patch.object(stats_api, "_quota_rpc", return_value={}) as quota:
+            try:
+                cold = stats_api.antigravity_model_source()
+                self.assertTrue(started.wait(timeout=5))
+                self.assertEqual(cold["total_tokens"], 20)
+                self.assertTrue(cold["available"])
+                self.assertFalse(stats_api.antigravity_status()["available"])
+                self.assertFalse(stats_api.antigravity_tokens()["live"])
+                probe.assert_called_once()
+                rpc.assert_not_called()
+                quota.assert_not_called()
+            finally:
+                release.set()
+                with stats_api._LS_PROBE_LOCK:
+                    pass
+
+            self.assertTrue(stats_api.antigravity_status()["available"])
+            quota.assert_called_once_with(12001, None)
+            self.assertTrue(stats_api.antigravity_tokens()["live"])
+            self.assertEqual(stats_api.antigravity_model_source()["total_tokens"], 20)
+            probe.assert_called_once()
+
+    def test_offline_result_keeps_local_usage_available(self):
+        with patch.multiple(stats_api, _LS_CACHE=(0.0, None, None),
+                            ANTIGRAVITY_DB="", ANTIGRAVITY_CLI_DB="",
+                            _AG_BRAIN_DIR="", _AG_CLI_BRAIN_DIR=""), \
+             patch.object(stats_api, "_discover_ls", return_value=(None, None)) as probe, \
+             patch.object(stats_api, "_ag_load_cache", return_value={
+                 "example": {"calls": 1, "input": 12, "output": 3, "cache_read": 1,
+                             "models": {"Gemini 4 Hydrogen": [1, 12, 3, 1]}},
+             }):
+            self.assertEqual(stats_api.antigravity_model_source()["total_tokens"], 16)
+            with stats_api._LS_PROBE_LOCK:
+                pass
+            result = stats_api.antigravity_tokens()
+            self.assertTrue(result["available"])
+            self.assertEqual(result["total_tokens"], 16)
+            self.assertFalse(result["live"])
+            probe.assert_called_once()
 
 
 if __name__ == "__main__":

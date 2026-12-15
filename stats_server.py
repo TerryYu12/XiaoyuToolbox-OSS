@@ -510,7 +510,7 @@ _APPEARANCE_DEFAULTS = {
     "bgOpacity": 100, "bgBrightness": 100, "bgZoom": 100,
     "bgX": 0, "bgY": 0, "cardOpacity": 100, "cardBlur": 0,
 }
-_APPEARANCE_THEMES = {"dark", "light", "ocean", "violet", "forest", "sepia", "slate"}
+_APPEARANCE_THEMES = {"dark", "light", "ocean", "violet", "forest", "sepia", "slate", "warp"}
 _APPEARANCE_FONTS = {"default", "yahei", "simsun", "kaiti"}
 _APPEARANCE_SCALES = {"0.9", "1", "1.1", "1.25"}
 _APPEARANCE_IMAGE_PREFIX = "data:image/jpeg;base64,"

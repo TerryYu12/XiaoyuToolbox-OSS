@@ -12599,6 +12599,7 @@
       { id: 'forest', name: '森林绿',      mode: 'dark',  dots: ['#06120e', '#1a3a2e', '#2ec27e'] },
       { id: 'sepia',  name: '暖纸',        mode: 'light', dots: ['#f6efe2', '#e8dcc6', '#b5651d'] },
       { id: 'slate',  name: '雾灰',        mode: 'light', dots: ['#eef1f5', '#e2e7ee', '#4a6785'] },
+      { id: 'warp',   name: '暖炭终端 · Warp', mode: 'dark',  dots: ['#2b2622', '#383330', '#f7f5f0'] },
     ];
     const APPR_THEME_BY_ID = {};
     APPR_THEMES.forEach(t => { APPR_THEME_BY_ID[t.id] = t; });

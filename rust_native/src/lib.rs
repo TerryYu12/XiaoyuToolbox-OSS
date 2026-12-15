@@ -1,6 +1,7 @@
 use pyo3::prelude::*;
 
 mod claude_guard;
+mod codex_rollouts;
 mod disk_prefilter;
 mod model_compare;
 mod model_rank_view;
@@ -17,6 +18,8 @@ fn version() -> &'static str {
 fn _xy_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(claude_guard::parse_claude_native_file_guarded, m)?)?;
+    m.add_function(wrap_pyfunction!(codex_rollouts::parse_codex_rollout_file, m)?)?;
+    m.add_function(wrap_pyfunction!(codex_rollouts::parse_codex_rollout_batch, m)?)?;
     m.add_class::<disk_prefilter::DiskFilePrefilter>()?;
     m.add_function(wrap_pyfunction!(scanner::scan_tree, m)?)?;
     m.add_function(wrap_pyfunction!(scanner::walk_dir_fast, m)?)?;

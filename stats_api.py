@@ -1391,7 +1391,8 @@ ANTIGRAVITY_DB = os.path.expanduser(
 ANTIGRAVITY_CLI_DB = os.path.expanduser(
     r"~\.gemini\antigravity-cli\conversation_summaries.db")
 # Antigravity 语言服务器端点缓存（端口/令牌每次启动都变）
-_LS_CACHE = {"ts": 0, "port": None, "token": None}
+_LS_CACHE = (0.0, None, None)
+_LS_PROBE_LOCK = threading.Lock()
 
 # CCS app_type -> 工具名（用户口径）
 CCS_TOOL_LABELS = {
@@ -1818,37 +1819,39 @@ def ccs_by_tool(since_ts=None):
 # 按模型单价折算，覆盖 CCS 运行期间走 Codex++ 的流量）；仅 CCS 离线时段缺计价。
 CODEX_SESSIONS_DIR = os.path.expanduser(r"~\.codex\sessions")
 CODEX_ARCHIVED_DIR = os.path.expanduser(r"~\.codex\archived_sessions")
-_CODEX_MEM = {"files": {}, "paths": [], "listed_at": 0.0}
+_CODEX_CACHE_VERSION = 1
+_CODEX_MEM = {"files": {}, "paths": [], "listed_at": 0.0, "loaded": False}
 _CODEX_LOCK = threading.Lock()
+_CODEX_SAVE_LOCK = threading.Lock()
 
 
 def _codex_rollout_files():
     import codex_rollout_index
     return codex_rollout_index.list_rollout_paths(
-        CODEX_SESSIONS_DIR, CODEX_ARCHIVED_DIR, include_archived=True, ttl=5.0
+        CODEX_SESSIONS_DIR, CODEX_ARCHIVED_DIR, include_archived=True, include_zst=True, ttl=5.0
     )
 
 
 def _codex_paths():
-    """rollout 文件列表（复用 codex_rollout_index 5 秒缓存）。"""
+    """rollout 文件列表（复用 codex_rollout_index 5 秒缓存，含已压缩 .jsonl.zst）。"""
     import codex_rollout_index
     paths = codex_rollout_index.list_rollout_paths(
-        CODEX_SESSIONS_DIR, CODEX_ARCHIVED_DIR, include_archived=True, ttl=5.0
+        CODEX_SESSIONS_DIR, CODEX_ARCHIVED_DIR, include_archived=True, include_zst=True, ttl=5.0
     )
     _CODEX_MEM["paths"] = paths
     _CODEX_MEM["listed_at"] = time.time()
     return paths
 
 
-def _codex_parse_file(path, mtime):
-    """解析单个 rollout 文件，返回 (per-file 行, 模型明细行, 逐事件行)。
+def _codex_parse_stream(stream, mtime):
+    """解析单个 rollout 二进制行流，返回 (per-file 行, 模型明细行, 逐事件行)。
 
     per-file: (mtime, requests, input, cached, cache_write, output)，
     取文件末尾 total_token_usage（全会话累计）。
     模型明细：按逐响应 last_token_usage 的占比，把该文件的累计值分摊到
     文件里出现过的各模型上——会话续跑/压缩会让「逐响应求和」比累计值少
     20%+，直接用心智模型明细之和会小于卡片总量（环形图看起来「统计不全」）。
-    逐事件行 (ts, 纯input, output, cache_read, cache_write) 供 pulse 的
+    逐事件行 (ts, 纯input, output, cache_read, cache_write, model) 供 pulse 的
     分钟/小时桶使用——与累计值同一次读盘产出，避免同一批文件被解析两遍。
     """
     last = None
@@ -1857,58 +1860,52 @@ def _codex_parse_file(path, mtime):
     previous_snapshot = None
     model_usage = {}
     events = []
-    try:
-        # 二进制读 + bytes 子串预筛（rollout 全量 1.2GB，比文本模式快约 40%）；
-        # 命中的行才 json.loads，损坏的 UTF-8 由 json 异常兜住不影响全文件。
-        with open(path, "rb") as fh:
-            for line in fh:
-                if b'"turn_context"' in line:
-                    try:
-                        entry = json.loads(line)
-                        payload = entry.get("payload") or {}
-                        if entry.get("type") == "turn_context":
-                            current_model = payload.get("model") or current_model
-                    except Exception:
-                        pass
-                if b'"last_token_usage"' in line:
-                    reqs += 1
-                    last = line
-                    try:
-                        entry = json.loads(line)
-                        info = ((entry.get("payload") or {}).get("info") or {})
-                        usage = info.get("last_token_usage") or {}
-                        total_usage = info.get("total_token_usage") or {}
-                        snapshot = tuple(total_usage.get(k, 0) or 0 for k in (
-                            "input_tokens", "cached_input_tokens",
-                            "cache_write_input_tokens", "output_tokens"))
-                        # rollout 有少量重复发出的 token_count 快照；同一累计值只计一次。
-                        if snapshot != previous_snapshot:
-                            model_name = current_model or "未识别模型"
-                            row = model_usage.setdefault(model_name, [0, 0, 0, 0, 0])
-                            row[0] += 1
-                            row[1] += usage.get("input_tokens", 0) or 0
-                            row[2] += usage.get("cached_input_tokens", 0) or 0
-                            row[3] += usage.get("cache_write_input_tokens", 0) or 0
-                            row[4] += usage.get("output_tokens", 0) or 0
-                            ts = _timestamp_epoch(entry.get("timestamp"))
-                            if ts:
-                                e_inp = usage.get("input_tokens", 0) or 0
-                                e_cached = usage.get("cached_input_tokens", 0) or 0
-                                e_cw = usage.get("cache_write_input_tokens", 0) or 0
-                                e_out = usage.get("output_tokens", 0) or 0
-                                if e_cached > e_inp:
-                                    e_pure, e_cr = e_inp, e_cached
-                                else:
-                                    e_pure, e_cr = e_inp - e_cached, e_cached
-                                events.append((ts, e_pure, e_out, e_cr, e_cw, model_name))
-                        previous_snapshot = snapshot
-                    except Exception:
-                        # 不让一个损坏的事件影响全文件累计值。
-                        pass
-                elif last is None and b"total_token_usage" in line:
-                    last = line
-    except OSError:
-        return None, [], []
+    for line in stream:
+        if b'"turn_context"' in line:
+            try:
+                entry = json.loads(line)
+                payload = entry.get("payload") or {}
+                if entry.get("type") == "turn_context":
+                    current_model = payload.get("model") or current_model
+            except Exception:
+                pass
+        if b'"last_token_usage"' in line:
+            reqs += 1
+            last = line
+            try:
+                entry = json.loads(line)
+                info = ((entry.get("payload") or {}).get("info") or {})
+                usage = info.get("last_token_usage") or {}
+                total_usage = info.get("total_token_usage") or {}
+                snapshot = tuple(total_usage.get(k, 0) or 0 for k in (
+                    "input_tokens", "cached_input_tokens",
+                    "cache_write_input_tokens", "output_tokens"))
+                # rollout 有少量重复发出的 token_count 快照；同一累计值只计一次。
+                if snapshot != previous_snapshot:
+                    model_name = current_model or "未识别模型"
+                    row = model_usage.setdefault(model_name, [0, 0, 0, 0, 0])
+                    row[0] += 1
+                    row[1] += usage.get("input_tokens", 0) or 0
+                    row[2] += usage.get("cached_input_tokens", 0) or 0
+                    row[3] += usage.get("cache_write_input_tokens", 0) or 0
+                    row[4] += usage.get("output_tokens", 0) or 0
+                    ts = _timestamp_epoch(entry.get("timestamp"))
+                    if ts:
+                        e_inp = usage.get("input_tokens", 0) or 0
+                        e_cached = usage.get("cached_input_tokens", 0) or 0
+                        e_cw = usage.get("cache_write_input_tokens", 0) or 0
+                        e_out = usage.get("output_tokens", 0) or 0
+                        if e_cached > e_inp:
+                            e_pure, e_cr = e_inp, e_cached
+                        else:
+                            e_pure, e_cr = e_inp - e_cached, e_cached
+                        events.append((ts, e_pure, e_out, e_cr, e_cw, model_name))
+                previous_snapshot = snapshot
+            except Exception:
+                # 不让一个损坏的事件影响全文件累计值。
+                pass
+        elif last is None and b"total_token_usage" in line:
+            last = line
     if not last:
         return None, [], events
     try:
@@ -1942,46 +1939,161 @@ def _codex_parse_file(path, mtime):
     return row, model_rows, events
 
 
+def _codex_parse_file_py(path, mtime):
+    """纯 Python 回退：解析单个 Codex rollout 文件（支持 .jsonl 与 .jsonl.zst）。"""
+    try:
+        if path.endswith(".zst"):
+            zstd = _dsh_zstd()
+            if zstd is None:
+                return None, [], []
+            with open(path, "rb") as fh:
+                with zstd.ZstdDecompressor().stream_reader(fh, read_across_frames=True) as sr:
+                    return _codex_parse_stream(io.BufferedReader(sr), mtime)
+        # 二进制读 + bytes 子串预筛（rollout 全量 1.2GB，比文本模式快约 40%）；
+        # 命中的行才 json.loads，损坏的 UTF-8 由 json 异常兜住不影响全文件。
+        with open(path, "rb") as fh:
+            return _codex_parse_stream(fh, mtime)
+    except Exception:
+        return None, [], []
+
+
+def _codex_parse_file(path, mtime):
+    """解析单个 Codex rollout 文件（优先 Rust _xy_native，缺扩展时回退纯 Python）。"""
+    if _XY_NATIVE is not None and hasattr(_XY_NATIVE, "parse_codex_rollout_file"):
+        return _XY_NATIVE.parse_codex_rollout_file(path, float(mtime))
+    return _codex_parse_file_py(path, mtime)
+
+
+def _codex_load_cache_locked():
+    """从磁盘加载 per-file 解析缓存（须持有 _CODEX_LOCK；JSON 数组还原为元组）。"""
+    if _CODEX_MEM.get("loaded"):
+        return
+    _CODEX_MEM["loaded"] = True
+    path = _CODEX_CACHE_FILE
+    if not path or not os.path.isfile(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:
+        return
+    if not isinstance(raw, dict) or raw.get("version") != _CODEX_CACHE_VERSION:
+        return
+    files = raw.get("files")
+    if not isinstance(files, dict):
+        return
+    cache = _CODEX_MEM["files"]
+    for p, entry in files.items():
+        if p in cache or not isinstance(entry, list) or len(entry) != 4:
+            continue
+        key_raw, row_raw, mrows_raw, evs_raw = entry
+        if not isinstance(key_raw, list) or len(key_raw) != 2:
+            continue
+        try:
+            key = (int(key_raw[0]), int(key_raw[1]))
+            row = tuple(row_raw) if isinstance(row_raw, list) and len(row_raw) == 6 else None
+            mrows = [tuple(r) for r in (mrows_raw or []) if isinstance(r, list) and len(r) == 7]
+            evs = [tuple(e) for e in (evs_raw or []) if isinstance(e, list) and len(e) == 6]
+            cache[p] = (key, row, mrows, evs)
+        except (TypeError, ValueError):
+            continue
+
+
+def _codex_save_cache(snapshot_files):
+    """原子写盘 Codex rollout 解析缓存（独立锁序列化，避免阻塞读路径）。"""
+    path = _CODEX_CACHE_FILE
+    if not path:
+        return
+    with _CODEX_SAVE_LOCK:
+        tmp_path = None
+        try:
+            cache_dir = os.path.dirname(path) or "."
+            os.makedirs(cache_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix=".codex_cache_", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"version": _CODEX_CACHE_VERSION, "files": snapshot_files},
+                    fh, ensure_ascii=False, separators=(",", ":"),
+                )
+            os.replace(tmp_path, path)
+            tmp_path = None
+        except Exception:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+
 def _codex_scan(since_ts=None):
     """按窗口刷新 rollout per-file 解析缓存，返回窗口内文件 {path: 缓存项}。
 
     缓存项: (key, per-file 行, 模型明细行, 逐事件行)，key = (size, mtime)。
-    只解析「窗口内且 (size, mtime) 变化」的文件：默认 7 天窗口只需读
-    30/358 个文件（约 0.4GB），全量 1.2GB 只在选「全部」或后台预热时读，
-    因此冷启动不再为一次汇总扫完所有历史（2026-10-08）。
+    优先从磁盘缓存预加载，未命中或 (size, mtime) 变化的文件按体量降序交由
+    Rust _xy_native 并行批量解析（无扩展时回退纯 Python）；仅在窗口内解析
+    变更文件，因此冷启动与热重启均无需每次重扫全量历史。
     解析在锁外进行、写入加锁，后台预热与请求线程不会长时间互相阻塞。
     """
     paths = _codex_paths()
-    cache = _CODEX_MEM["files"]
-    live = set()
-    for p in paths:
-        try:
-            st = os.stat(p)
-        except OSError:
-            continue
-        live.add(p)
-        # 宽放 2 天初筛：Windows 上 Codex 长会话可能保持初始 mtime（如昨夜 23:55 创建、跑入今日凌晨），
-        # 若严格按 since_ts 过滤会把跨夜/跨自然日的今日用量整盘漏掉；留给 _codex_window_ratio 精确切分。
-        if since_ts and st.st_mtime < (since_ts - 172800):
-            continue
-        key = (st.st_size, int(st.st_mtime))
-        with _CODEX_LOCK:
+    with _CODEX_LOCK:
+        _codex_load_cache_locked()
+        cache = _CODEX_MEM["files"]
+        live = set()
+        to_parse = []
+        for p in paths:
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            live.add(p)
+            # 宽放 2 天初筛：Windows 上 Codex 长会话可能保持初始 mtime（如昨夜 23:55 创建、跑入今日凌晨），
+            # 若严格按 since_ts 过滤会把跨夜/跨自然日的今日用量整盘漏掉；留给 _codex_window_ratio 精确切分。
+            if since_ts and st.st_mtime < (since_ts - 172800):
+                continue
+            key = (st.st_size, int(st.st_mtime))
             hit = cache.get(p)
             if hit and hit[0] == key:
                 continue
-        parsed = _codex_parse_file(p, st.st_mtime)
-        with _CODEX_LOCK:
-            cache[p] = (key,) + parsed
+            to_parse.append((p, st.st_mtime, st.st_size, key))
+
+    parsed_items = []
+    if to_parse:
+        to_parse.sort(key=lambda item: item[2], reverse=True)
+        if _XY_NATIVE is not None and hasattr(_XY_NATIVE, "parse_codex_rollout_batch"):
+            parsed_list = _XY_NATIVE.parse_codex_rollout_batch(
+                [(p, float(mt)) for p, mt, _sz, _k in to_parse]
+            )
+        else:
+            parsed_list = [_codex_parse_file_py(p, mt) for p, mt, _sz, _k in to_parse]
+        parsed_items = [
+            (p, key, parsed)
+            for (p, _mt, _sz, key), parsed in zip(to_parse, parsed_list)
+        ]
+
+    dirty = False
+    to_save = None
     with _CODEX_LOCK:
+        cache = _CODEX_MEM["files"]
+        if parsed_items:
+            for p, key, parsed in parsed_items:
+                cache[p] = (key,) + parsed
+            dirty = True
         for p in [k for k in cache if k not in live]:
             cache.pop(p, None)   # 已删除的文件不留缓存
-        return {
+            dirty = True
+        if dirty:
+            to_save = dict(cache)
+        result = {
             p: item for p, item in cache.items()
             if not since_ts or (
                 any(ev[0] >= since_ts for ev in item[3])
                 if item[3] else item[0][1] >= since_ts
             )
         }
+
+    if dirty and to_save is not None:
+        _codex_save_cache(to_save)
+    return result
 
 
 def _codex_window_ratio(events, since_ts):
@@ -2129,31 +2241,60 @@ def codex_stats(since_ts=None):
     }
 
 
-def _ls_info():
-    """发现 Antigravity 语言服务器的 (port, csrf_token)。
+def _refresh_ls_info():
+    """在持有探测锁时更新端点。有效期从探测结束起算。"""
+    global _LS_CACHE
+    expires, port, token = _LS_CACHE
+    if time.monotonic() < expires:
+        return port, token
+    port, token = _discover_ls()
+    _LS_CACHE = (time.monotonic() + (60 if port else 5), port, token)
+    return port, token
 
-    端口/令牌每次启动都变；成功结果缓存 60 秒，失败只缓存 5 秒。
-    优先采用 PowerShell Get-CimInstance，快速且不依赖弃用的 wmic；
-    并对监听端口进行 Connect 协议验证，避免误取普通 HTTP 端口。
-    """
-    now = time.time()
-    ttl = 60 if _LS_CACHE["port"] else 5
-    if _LS_CACHE["ts"] and now - _LS_CACHE["ts"] < ttl:
-        return _LS_CACHE["port"], _LS_CACHE["token"]
+
+def _refresh_ls_info_in_background():
+    try:
+        _refresh_ls_info()
+    finally:
+        _LS_PROBE_LOCK.release()
+
+
+def _ls_info(*, cached_only=False):
+    """仪表盘只读端点快照，缓存缺失或过期时安排一次后台探测。"""
+    expires, port, token = _LS_CACHE
+    if time.monotonic() < expires:
+        return port, token
+    if not cached_only:
+        with _LS_PROBE_LOCK:
+            return _refresh_ls_info()
+    if _LS_PROBE_LOCK.acquire(blocking=False):
+        try:
+            threading.Thread(target=_refresh_ls_info_in_background, daemon=True,
+                             name="antigravity-ls-probe").start()
+        except RuntimeError:
+            _LS_PROBE_LOCK.release()
+    return None, None
+
+
+def _discover_ls():
+    """用 CIM 枚举语言服务进程并验证其本地 Connect 端口。"""
     pid = port = token = None
 
     # 1. 优先 PowerShell CIM 获取（秒级，不卡 WMI）
     try:
         ps_cmd = (
-            "Get-CimInstance Win32_Process -Filter \\\"Name = 'language_server.exe'\\\" | "
+            "Get-CimInstance Win32_Process -Filter 'Name = ''language_server.exe''' | "
             "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress"
         )
         # creationflags=CREATE_NO_WINDOW：windowed（无控制台）运行时防止闪现黑窗
-        out = subprocess.run(
+        result = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_cmd],
             capture_output=True, text=True, timeout=8,
             encoding="utf-8", errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW).stdout.strip()
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        out = result.stdout.strip()
+        if result.returncode == 0 and not out:
+            return None, None
         if out:
             data = json.loads(out)
             if isinstance(data, list):
@@ -2194,11 +2335,11 @@ def _ls_info():
         try:
             nets = subprocess.run(["netstat", "-ano"], capture_output=True,
                                   text=True, timeout=15,
-                                  errors="replace",
+                                  encoding="gbk", errors="replace",
                                   creationflags=subprocess.CREATE_NO_WINDOW).stdout
             ports = sorted({int(re.search(r"127\.0\.0\.1:(\d+)", l).group(1))
                             for l in nets.splitlines()
-                            if "LISTENING" in l and f" {pid}" in l
+                            if "LISTENING" in l and l.split()[-1] == pid
                             and re.search(r"127\.0\.0\.1:(\d+)", l)})
             if ports:
                 import ssl
@@ -2228,8 +2369,7 @@ def _ls_info():
                     port = ports[0]
         except Exception:
             port = None
-    _LS_CACHE.update({"ts": now, "port": port, "token": token})
-    return port, token
+    return (port, token) if port else (None, None)
 
 
 def _quota_rpc(port, token, timeout=10):
@@ -2262,6 +2402,7 @@ def _base_dir():
 
 
 _AG_CACHE_FILE = os.path.join(_base_dir(), "antigravity_agg.json")
+_CODEX_CACHE_FILE = os.path.join(_base_dir(), "codex_rollout_cache.json")
 _AG_MEM = {"loaded": False, "data": {}}
 _AG_LOCK = threading.RLock()
 
@@ -2270,9 +2411,9 @@ def _ls_call(method, body, timeout=60):
     """调本地语言服务器的 Connect RPC。"""
     import ssl
     import urllib.request
-    port, token = _ls_info()
+    port, token = _ls_info(cached_only=True)
     if not port:
-        raise RuntimeError("Antigravity 未运行")
+        raise RuntimeError("Antigravity 语言服务暂不可用")
     url = (f"https://127.0.0.1:{port}/exa.language_server_pb."
            f"LanguageServerService/{method}")
     req = urllib.request.Request(
@@ -2338,6 +2479,9 @@ _AG_CLI_LOG_DIR = os.path.expanduser(r"~\.gemini\antigravity-cli\log")
 _AG_CLI_MAIN_LOG = os.path.expanduser(r"~\.gemini\antigravity-cli\cli.log")
 _AG_STATE_FILE = os.path.expanduser(r"~\.gemini\antigravity\antigravity_state.pbtxt")
 _AG_NATIVE_MEM = {"files": {}}
+# 仅记录成功读到 EOF 且无用量的本地文件；不写进汇总账本，RPC 在线时仍照常取数。
+_AG_EMPTY_TRANSCRIPTS = {}
+_AG_EMPTY_TRANSCRIPT_LIMIT = 2048
 _AG_NATIVE_LOCK = threading.Lock()
 _AG_CLI_LOG_MEM = {"files": {}, "cid_models": {}}
 _AG_CLI_LOG_LOCK = threading.Lock()
@@ -2500,7 +2644,7 @@ def _resolve_ag_model(model_id):
     _ag_load_cache()
     if model_id in _ANTIGRAVITY_MODEL_MAP:
         return _strip_ag_effort(_ANTIGRAVITY_MODEL_MAP[model_id])
-    if model_id.startswith("MODEL_"):
+    if model_id.startswith("MODEL_") and _ls_info(cached_only=True)[0]:
         _sync_ag_model_map(min_interval=60.0)
         if model_id in _ANTIGRAVITY_MODEL_MAP:
             return _strip_ag_effort(_ANTIGRAVITY_MODEL_MAP[model_id])
@@ -2746,10 +2890,18 @@ def _ag_iso_to_epoch(ts_str):
         return 0.0
 
 
+def _ag_file_fingerprint(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _ag_agg_from_transcript(cid, mtime, title, fallback_model=""):
     """LS RPC 不可用时，从本机 IDE/CLI brain/<cid>/transcript.jsonl 兜底聚合会话模型与用量。"""
     tr_path, st, is_cli = _ag_find_transcript(cid)
     if not tr_path:
+        return None
+    # 调用方持有 _AG_LOCK。每次仍 stat；追加、替换或原长改写后会重新解析。
+    signature = _ag_file_fingerprint(st)
+    if _AG_EMPTY_TRANSCRIPTS.get(tr_path) == signature:
         return None
     calls = 0
     steps = 0
@@ -2807,6 +2959,17 @@ def _ag_agg_from_transcript(cid, mtime, title, fallback_model=""):
                     dm[1] += i
                     dm[2] += o
                     dm[3] += cr
+            if calls == 0:
+                # Windows 的 path stat 与 fd stat 可能采用不同的 ctime 语义。
+                # ctime 仅用同一路径前后两次 stat 比；句柄须能对上文件标识、大小和 mtime。
+                read_st = os.fstat(f.fileno())
+                read_key = (read_st.st_dev, read_st.st_ino, read_st.st_size, read_st.st_mtime_ns)
+                if (read_st.st_ino and read_key == signature[:4]
+                        and _ag_file_fingerprint(os.stat(tr_path)) == signature):
+                    if (tr_path not in _AG_EMPTY_TRANSCRIPTS
+                            and len(_AG_EMPTY_TRANSCRIPTS) >= _AG_EMPTY_TRANSCRIPT_LIMIT):
+                        _AG_EMPTY_TRANSCRIPTS.pop(next(iter(_AG_EMPTY_TRANSCRIPTS)))
+                    _AG_EMPTY_TRANSCRIPTS[tr_path] = signature
     except OSError:
         return None
     if calls == 0:
@@ -2838,7 +3001,7 @@ def antigravity_tokens(days=None, max_conversations=30, since=None):
         # LS 在线状态（离线只能读缓存/transcript）
         ls_alive = False
         try:
-            port, token = _ls_info()
+            port, _ = _ls_info(cached_only=True)
             if port:
                 ls_alive = True
                 _sync_ag_model_map(min_interval=300.0)
@@ -3014,7 +3177,7 @@ def antigravity_tokens(days=None, max_conversations=30, since=None):
 
         if not cache:
             return {"name": "Antigravity", "available": False,
-                    "reason": "未找到任何 Antigravity 会话数据（LS 离线且无本地缓存）"}
+                    "reason": "未找到 Antigravity 会话数据"}
 
         # 窗口过滤：按日聚合的裁剪（支持 since 秒级时间戳精确对齐本地时区自然日）
         since_date = None
@@ -3144,7 +3307,7 @@ def antigravity_tokens(days=None, max_conversations=30, since=None):
         "available": True,
         "live": ls_alive,
         "source": "antigravity:ls_rpc(modelUsage)" if ls_alive else "antigravity:cache",
-        "note": "本地 LS + DB 全量真实记账" if ls_alive else "展示本地历史持久化记账（LS 当前离线）",
+        "note": "本地 LS + DB 全量真实记账" if ls_alive else "展示本地会话与历史记账",
         "tracked_conversations": len(cache),
         "db_conversations": len(conv_items) if conv_items else len(cache),
         **tot,
@@ -3170,10 +3333,10 @@ def antigravity_status():
             con.close()
         except Exception:
             pass
-    port, token = _ls_info()
+    port, token = _ls_info(cached_only=True)
     if not port:
         base.update({"available": False,
-                     "reason": "Antigravity 未运行（找不到语言服务器）"})
+                     "reason": "Antigravity 语言服务暂不可用"})
         return base
     try:
         data = _quota_rpc(port, token)
@@ -3389,6 +3552,11 @@ _CLAUDE_NATIVE_CACHE = {"rows": None, "files": {}}
 _CLAUDE_NATIVE_BG = {"started": False}
 _CLAUDE_NATIVE_LOCK = threading.Lock()
 _WARM = {"started": False}
+
+try:
+    import _xy_native as _XY_NATIVE
+except Exception:
+    _XY_NATIVE = None
 
 
 def _claude_native_parse(path):
@@ -3950,6 +4118,7 @@ def warm_caches():
         return
     _WARM["started"] = True
     _claude_native_bg_start()
+    _ls_info(cached_only=True)
 
     def _loop():
         time.sleep(20)          # 同上：错开首屏，避免与窗口内解析抢 GIL

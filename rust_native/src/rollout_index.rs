@@ -1,24 +1,58 @@
 //! Enumerate exactly the Python glob depths used by the shared Codex index.
 use pyo3::prelude::*;
+use std::collections::HashSet;
 use std::fs::{self, DirEntry, Metadata};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 type Rollout = (String, f64, u64);
 
-fn rollout_name(name: &str) -> bool {
+fn match_rollout(name: &str, include_zst: bool) -> Option<bool> {
     const PREFIX: &[u8] = b"rollout-";
-    const SUFFIX: &[u8] = b".jsonl";
+    const PLAIN_SUFFIX: &[u8] = b".jsonl";
+    const ZST_SUFFIX: &[u8] = b".jsonl.zst";
     let b = name.as_bytes();
-    if b.len() < PREFIX.len() + SUFFIX.len() {
-        return false;
+    if b.len() < PREFIX.len() + PLAIN_SUFFIX.len() {
+        return None;
     }
     let head = &b[..PREFIX.len()];
-    let tail = &b[b.len() - SUFFIX.len()..];
-    if cfg!(windows) {
-        head.eq_ignore_ascii_case(PREFIX) && tail.eq_ignore_ascii_case(SUFFIX)
+    let head_ok = if cfg!(windows) {
+        head.eq_ignore_ascii_case(PREFIX)
     } else {
-        head == PREFIX && tail == SUFFIX
+        head == PREFIX
+    };
+    if !head_ok {
+        return None;
+    }
+    let plain_tail = &b[b.len() - PLAIN_SUFFIX.len()..];
+    let is_plain = if cfg!(windows) {
+        plain_tail.eq_ignore_ascii_case(PLAIN_SUFFIX)
+    } else {
+        plain_tail == PLAIN_SUFFIX
+    };
+    if is_plain {
+        return Some(false);
+    }
+    if include_zst && b.len() >= PREFIX.len() + ZST_SUFFIX.len() {
+        let zst_tail = &b[b.len() - ZST_SUFFIX.len()..];
+        let is_zst = if cfg!(windows) {
+            zst_tail.eq_ignore_ascii_case(ZST_SUFFIX)
+        } else {
+            zst_tail == ZST_SUFFIX
+        };
+        if is_zst {
+            return Some(true);
+        }
+    }
+    None
+}
+
+fn stem_key(path: &str, suffix_len: usize) -> String {
+    let base = &path[..path.len() - suffix_len];
+    if cfg!(windows) {
+        base.to_lowercase()
+    } else {
+        base.to_owned()
     }
 }
 
@@ -40,7 +74,13 @@ fn followed_metadata(entry: &DirEntry) -> std::io::Result<Metadata> {
     fs::metadata(entry.path())
 }
 
-fn collect(dir: &Path, subdirs: u8, rows: &mut Vec<Rollout>) -> Option<()> {
+fn collect(
+    dir: &Path,
+    subdirs: u8,
+    include_zst: bool,
+    plain_rows: &mut Vec<Rollout>,
+    zst_rows: &mut Vec<Rollout>,
+) -> Option<()> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Some(());
     };
@@ -63,9 +103,9 @@ fn collect(dir: &Path, subdirs: u8, rows: &mut Vec<Rollout>) -> Option<()> {
                 _ => entry.path().is_dir(),
             };
             if is_dir {
-                collect(&entry.path(), subdirs - 1, rows)?;
+                collect(&entry.path(), subdirs - 1, include_zst, plain_rows, zst_rows)?;
             }
-        } else if rollout_name(name) {
+        } else if let Some(is_zst) = match_rollout(name, include_zst) {
             let Ok(m) = followed_metadata(&entry) else { continue };
             let modified = m.modified().ok()?;
             let ns = match modified.duration_since(UNIX_EPOCH) {
@@ -77,26 +117,45 @@ fn collect(dir: &Path, subdirs: u8, rows: &mut Vec<Rollout>) -> Option<()> {
             let seconds = ns.div_euclid(1_000_000_000) as f64;
             let partial = ns.rem_euclid(1_000_000_000) as f64;
             let path = entry.path();
-            rows.push((path.to_str()?.to_owned(), seconds + partial * 1e-9, m.len()));
+            let item = (path.to_str()?.to_owned(), seconds + partial * 1e-9, m.len());
+            if is_zst {
+                zst_rows.push(item);
+            } else {
+                plain_rows.push(item);
+            }
         }
     }
     Some(())
 }
 
 #[pyfunction]
+#[pyo3(signature = (sessions, archived, include_zst = false))]
 pub fn codex_rollout_entries(
     py: Python<'_>,
     sessions: String,
     archived: String,
+    include_zst: bool,
 ) -> Option<Vec<Rollout>> {
     py.allow_threads(|| {
-        let mut rows = Vec::new();
+        let mut plain_rows = Vec::new();
+        let mut zst_rows = Vec::new();
         if !sessions.is_empty() {
-            collect(Path::new(&sessions), 3, &mut rows)?;
+            collect(Path::new(&sessions), 3, include_zst, &mut plain_rows, &mut zst_rows)?;
         }
         if !archived.is_empty() {
-            collect(Path::new(&archived), 0, &mut rows)?;
+            collect(Path::new(&archived), 0, include_zst, &mut plain_rows, &mut zst_rows)?;
         }
-        Some(rows)
+        if include_zst && !zst_rows.is_empty() {
+            let plain_stems: HashSet<String> = plain_rows
+                .iter()
+                .map(|(p, _, _)| stem_key(p, 6))
+                .collect();
+            for item in zst_rows {
+                if !plain_stems.contains(&stem_key(&item.0, 10)) {
+                    plain_rows.push(item);
+                }
+            }
+        }
+        Some(plain_rows)
     })
 }

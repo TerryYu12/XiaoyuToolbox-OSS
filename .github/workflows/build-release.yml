@@ -83,6 +83,13 @@ jobs:
           Write-Output "APP_VERSION=$ver" >> $env:GITHUB_ENV
           Write-Host "Detected APP_VERSION: $ver"
 
+      - name: Build optional Rust native accelerator (_xy_native)
+        shell: pwsh
+        run: |
+          if (Test-Path "tools\build_native.py") {
+            python tools\build_native.py
+          }
+
       - name: Build executable with PyInstaller
         shell: pwsh
         run: |

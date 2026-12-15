@@ -109,3 +109,25 @@ class RolloutIndexTests(TestCase):
             third = self.write(self.day / "rollout-after-ttl.jsonl")
             now.return_value = 105.0
             self.assertCountEqual(index.list_rollout_paths(sessions, archive), [active, archived, second, third])
+
+    def test_include_zst_parity_and_stem_dedup(self):
+        native = self.backend()
+        same_plain = self.write(self.day / "rollout-same.jsonl")
+        same_zst = self.write(self.day / "rollout-same.jsonl.zst")
+        only_zst = self.write(self.day / "rollout-only.jsonl.zst")
+        arch_zst = self.write(self.archived / "rollout-arch.jsonl.zst")
+        sessions, archive = str(self.sessions), str(self.archived)
+
+        py_plain = index._scan_rollouts_python(sessions, archive, True, include_zst=False)
+        self.assertEqual({r[0] for r in py_plain}, {same_plain})
+        self.assertEqual(native(sessions, archive, False), py_plain)
+
+        py_zst = index._scan_rollouts_python(sessions, archive, True, include_zst=True)
+        self.assertEqual({r[0] for r in py_zst}, {same_plain, only_zst, arch_zst})
+        self.assertNotIn(same_zst, {r[0] for r in py_zst})
+        self.assertEqual(native(sessions, archive, True), py_zst)
+
+        # Legacy 2-arg native extension falls back cleanly on include_zst=True
+        with patch.object(index, "_xy_native", SimpleNamespace(codex_rollout_entries=lambda s, a: [(s, 0.0, 0)])):
+            res = index.list_rollout_entries(sessions, archive, include_zst=True, ttl=0)
+            self.assertEqual(res, py_zst)
