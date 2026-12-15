@@ -6624,7 +6624,7 @@
         <span class="service-name">本地翻译引擎</span>
         <span class="service-val">
           <span class="status-dot ${trans.running ? 'online' : 'offline'}"></span>
-          ${trans.model || 'Qwen3.5-4B'} (端口 ${trans.port || 8899}) · ${trans.running ? '运行中' : '未就绪'}
+          ${escapeHtml(trans.model || '本地模型')} (${trans.provider && trans.provider !== 'managed' ? escapeHtml(trans.provider) : '端口 ' + (trans.port || 8899)}) · ${trans.running ? '运行中' : '未就绪'}
         </span>
       </div>
       <div class="service-item">
@@ -6644,6 +6644,28 @@
     `;
   }
 
+  function getLocalModelLabel() {
+    if (window.LocalModelsUI && typeof window.LocalModelsUI.getDisplayName === 'function') {
+      const n = window.LocalModelsUI.getDisplayName();
+      if (n) return n;
+    }
+    const cfg = state.transConfig || {};
+    const prov = String(cfg.local_provider || 'managed').toLowerCase();
+    if (prov === 'ollama') {
+      return cfg.local_ollama_model ? `Ollama · ${cfg.local_ollama_model}` : 'Ollama (未选模型)';
+    }
+    if (prov === 'lmstudio') {
+      const m = String(cfg.local_lmstudio_model || '').split('/').pop();
+      return m ? `LM Studio · ${m}` : 'LM Studio (未选模型)';
+    }
+    const lm = String(cfg.local_model || '').trim();
+    if (lm) {
+      const base = lm.split(/[\\/]/).pop() || lm;
+      return base.replace(/\.gguf$/i, '');
+    }
+    return '本地模型';
+  }
+
   function renderTranslateTopBar(data) {
     const bar = document.getElementById('transHotkeysBar');
     const engineText = document.getElementById('transEngineText');
@@ -6656,7 +6678,8 @@
     }
     if (engineText) {
       const eng = state.currentEngine || 'cloud';
-      const engName = eng === 'cloud' ? '云端极速 (Google/Bing)' : (eng === 'api' ? '自定义 AI API' : '本地大模型 (Qwen3.5 4B)');
+      const localLbl = getLocalModelLabel();
+      const engName = eng === 'cloud' ? '云端极速 (Google/Bing)' : (eng === 'api' ? '自定义 AI API' : `本地大模型 (${localLbl})`);
       engineText.textContent = `当前引擎：${engName}`;
     }
   }
@@ -6691,13 +6714,18 @@
         p.classList.remove('active');
       }
     });
+    const localTag = document.getElementById('transLocalModelTag');
+    const localLbl = getLocalModelLabel();
+    if (localTag) {
+      localTag.textContent = localLbl;
+    }
     const tag = document.getElementById('transActiveModelTag');
     if (tag && state.transConfig) {
       tag.textContent = state.transConfig.api_model || 'DeepSeek/CC';
     }
     const engineText = document.getElementById('transEngineText');
     if (engineText) {
-      const engName = engine === 'cloud' ? '云端极速 (Google 多源)' : (engine === 'api' ? '自定义 AI API' : '本地大模型 (Qwen3.5 4B)');
+      const engName = engine === 'cloud' ? '云端极速 (Google 多源)' : (engine === 'api' ? '自定义 AI API' : `本地大模型 (${localLbl})`);
       engineText.textContent = `当前引擎：${engName}`;
     }
   }
@@ -6789,7 +6817,7 @@
 
       outputEl.value = data.translation || '';
       if (metaChip) {
-        const engLabel = data.engine === 'cloud' ? '云端直连' : (data.engine === 'api' ? '云端 AI API' : '本地 Qwen 4B');
+        const engLabel = data.engine === 'cloud' ? '云端直连' : (data.engine === 'api' ? '云端 AI API' : `本地 ${getLocalModelLabel()}`);
         metaChip.textContent = `耗时: ${data.ms || 0}ms · 引擎: ${engLabel} · 目标: ${data.to === 'zh' ? '中文' : '英文'}`;
         metaChip.style.display = 'inline-flex';
       }
@@ -6807,6 +6835,20 @@
 
   function initTranslateWorkspace() {
     loadTranslateEngineConfig();
+    if (window.LocalModelsUI && typeof window.LocalModelsUI.init === 'function') {
+      window.LocalModelsUI.init();
+    }
+    window.addEventListener('xy-local-model-changed', (ev) => {
+      const detail = ev?.detail;
+      if (detail?.config) {
+        state.transConfig = Object.assign({}, state.transConfig || {}, detail.config);
+        if (detail.config.trans_engine === 'local' && state.currentEngine !== 'local') {
+          applyEnginePillActive('local');
+          return;
+        }
+      }
+      applyEnginePillActive(state.currentEngine || 'cloud');
+    });
 
     const inputEl = document.getElementById('transInputText');
     const charCount = document.getElementById('transCharCount');
@@ -6822,6 +6864,9 @@
       pill.addEventListener('click', () => {
         const eng = pill.getAttribute('data-engine');
         applyEnginePillActive(eng);
+        if (eng === 'local' && window.LocalModelsUI && typeof window.LocalModelsUI.togglePanel === 'function') {
+          window.LocalModelsUI.togglePanel(true);
+        }
         fetch('http://127.0.0.1:8790/api/translate/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

@@ -39,6 +39,8 @@ webui_files = [
     ('cleaner_zone.js', 'webui'),
     ('agent_monitor.css', 'webui'),
     ('agent_monitor.js', 'webui'),
+    ('local_models.css', 'webui'),
+    ('local_models.js', 'webui'),
     ('icons/app_logo.svg', 'webui/icons'),
     ('icons/quota-antigravity.png', 'webui/icons'),
     ('icons/quota-claude.png', 'webui/icons'),
@@ -93,7 +95,7 @@ a = Analysis(
         'winrt._winrt_windows_foundation',
         '_xy_native',
         'ocr', 'popup', 'selection', 'tray_icon',
-        'translate_backend', 'stats_server', 'stats_api',
+        'local_model_manager', 'translate_backend', 'stats_server', 'stats_api',
         'ai_hub', 'ai_media_rankings', 'ai_code_rankings', 'hf_parquet',
         'codex_switcher',       # OpenAI 专区（开源保留的 Agent 模块）
         'codex_rollout_index',  # Codex rollout 文件共享索引

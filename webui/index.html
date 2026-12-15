@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="ag.css">
   <link rel="stylesheet" href="games.css">
   <link rel="stylesheet" href="agent_monitor.css">
+  <link rel="stylesheet" href="local_models.css">
 </head>
 <body>
   <!-- 自定义背景层：固定定位、负 z-index，恒在所有内容之下（样式见 style.css #xyBgLayer） -->
@@ -981,7 +982,7 @@
             <span class="ph-ico"><i class="ph ph-translate"></i></span>
             <div>
               <h2>翻译引擎</h2>
-              <p class="ph-desc">本地端侧、云端极速与自定义 API 三源分流，划词与 OCR 共用同一引擎配置。</p>
+              <p class="ph-desc">划词与 OCR 共用配置</p>
             </div>
           </div>
 
@@ -990,7 +991,7 @@
               <button class="engine-pill" data-engine="local">
                 <i class="ph ph-cpu pill-icon"></i>
                 <span>本地大模型</span>
-                <span class="pill-tag">Qwen3.5 4B</span>
+                <span class="pill-tag" id="transLocalModelTag">本地模型</span>
               </button>
               <button class="engine-pill active" data-engine="cloud">
                 <i class="ph ph-cloud-arrow-up pill-icon"></i>
@@ -1004,6 +1005,7 @@
               </button>
             </div>
             <div class="engine-actions">
+              <button type="button" class="btn-ghost" id="btnToggleLocalModels" aria-expanded="false"><i class="ph ph-sliders-horizontal"></i>本地模型</button>
               <button class="btn-ghost" id="btnToggleApiConfig"><i class="ph ph-gear-six"></i>引擎设置</button>
             </div>
           </div>
@@ -1035,6 +1037,8 @@
               </div>
             </div>
           </div>
+
+          <div class="local-model-panel" id="localModelPanel" hidden></div>
 
           <div class="trans-top-bar">
             <div class="trans-hotkeys-row" id="transHotkeysBar" style="display:flex;gap:9px;flex-wrap:wrap;"></div>
@@ -2084,6 +2088,7 @@
   <script src="codex_zone.js"></script>
   <script src="cleaner_zone.js"></script>
   <script src="agent_monitor.js"></script>
+  <script src="local_models.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

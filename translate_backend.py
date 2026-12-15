@@ -15,12 +15,15 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import urllib.parse
 from pathlib import Path
 
+import local_model_manager as lmm
+
 HERMES = os.environ.get("LOCALAPPDATA", r"C:\Users\11\AppData\Local")
-# 注意：runtimes/ 和 models/ 都在 hermes/ 目录下，不是直接在 Local 下
+# 注意：runtimes/ 和 models/ 都在 hermes/ 目录下，不是直接在 Local 下（历史兼容常量保留）
 RT = Path(HERMES) / "hermes" / "runtimes" / "llamacpp" / "b10679" / "cuda"
 # models 是 junction -> F:\AI Flies\hermes work\hermes-models，必须走 hermes 这一层
 MODELS = Path(HERMES) / "hermes" / "models"
@@ -31,30 +34,65 @@ PORT = 8899
 HOST = "127.0.0.1"
 
 # 翻译方向 -> 系统提示。temperature 低保证稳定，不花哨。
-SYS_ZH = (
-    "You are a professional literary translator. "
-    "Translate the user text into natural, fluent Chinese. "
-    "Output ONLY the translation. No explanations, no notes, no source echo."
-)
-SYS_EN = (
-    "You are a professional translator. "
-    "Translate the user text into natural English. "
-    "Output ONLY the translation. No explanations, no notes, no source echo."
-)
+SYS_ZH = lmm.SYS_ZH
+SYS_EN = lmm.SYS_EN
 
 
-def server_path():
-    return RT / "llama-server.exe"
+def _read_raw_config_dict():
+    if CONFIG_FILE.exists():
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            pass
+    return {}
 
 
-def model_path(name="Qwen3.5-4B-Q4_K_M.gguf"):
-    p = MODELS / name
-    if p.exists():
-        return p
-    fb = MODELS_FALLBACK / name
-    if fb.exists():
-        return fb
-    raise FileNotFoundError(f"模型不存在: {p}（也试了兜底 {fb}）")
+def get_active_local_model(cfg=None):
+    """获取当前选中的托管本地 GGUF 模型名或路径。"""
+    c = cfg if cfg is not None else load_trans_engine_config()
+    m = (c.get("local_model") or "").strip()
+    if m:
+        return m
+    raw = _read_raw_config_dict()
+    legacy_m = (raw.get("model") or "").strip()
+    return legacy_m or "Qwen3.5-4B-Q4_K_M.gguf"
+
+
+def get_active_local_display_name(cfg=None):
+    """返回供前端 / 浮窗徽标展示的人类可读本地模型名称。"""
+    c = cfg if cfg is not None else load_trans_engine_config()
+    prov = (c.get("local_provider") or "managed").strip().lower()
+    if prov == "ollama":
+        m = (c.get("local_ollama_model") or "").strip()
+        return f"Ollama · {m}" if m else "Ollama (未选模型)"
+    if prov == "lmstudio":
+        m = (c.get("local_lmstudio_model") or "").strip()
+        short = m.split("/")[-1] if m else ""
+        return f"LM Studio · {short}" if short else "LM Studio (未选模型)"
+    m = get_active_local_model(c)
+    return Path(m).stem if m else "Qwen3.5-4B-Q4_K_M"
+
+
+def server_path(cfg=None):
+    c = cfg if cfg is not None else load_trans_engine_config()
+    p = lmm.resolve_runtime_path(c.get("local_runtime_path", ""))
+    if p is None:
+        raise FileNotFoundError(
+            "未找到 llama-server.exe，请在「翻译引擎 → 本地模型」指定运行时路径或切换 Ollama / LM Studio"
+        )
+    return p
+
+
+def model_path(name=None, cfg=None):
+    c = cfg if cfg is not None else load_trans_engine_config()
+    target = (name or "").strip() or get_active_local_model(c)
+    return lmm.resolve_model_path(
+        target,
+        models_dir=c.get("local_models_dir", ""),
+        custom_models=c.get("local_custom_models") or [],
+    )
 
 
 def port_busy(port=PORT):
@@ -63,26 +101,171 @@ def port_busy(port=PORT):
         return s.connect_ex((HOST, port)) == 0
 
 
-def start_server(model="Qwen3.5-4B-Q4_K_M.gguf", ngl=99, threads=6, ctx=65536):
+def kill_server_by_port(port=PORT):
+    """按端口精确定位监听进程并终止（避免按进程名误杀）。"""
+    no_win = 0x08000000
+    killed = False
+    try:
+        out = subprocess.run(
+            ["netstat", "-ano"],
+            capture_output=True,
+            text=True,
+            encoding="gbk",
+            errors="replace",
+            timeout=8,
+            creationflags=no_win,
+        )
+        pids = set()
+        for line in out.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and "LISTENING" in parts:
+                local_addr = parts[1]
+                if local_addr.endswith(f":{port}"):
+                    pid = parts[-1]
+                    if pid.isdigit() and int(pid) > 0:
+                        pids.add(pid)
+        for pid in pids:
+            r = subprocess.run(
+                ["taskkill", "/F", "/PID", pid],
+                capture_output=True,
+                text=True,
+                encoding="gbk",
+                errors="replace",
+                timeout=8,
+                creationflags=no_win,
+            )
+            if r.returncode == 0:
+                killed = True
+    except Exception as e:
+        print(f"杀进程失败({port}): {e}", file=sys.stderr)
+    return killed or not port_busy(port)
+
+
+def pick_path_winforms(kind="gguf", initial_dir=""):
+    """通过独立 PowerShell STA 子进程弹出原生文件/目录选择框（避免跨线程创建 Tk）。"""
+    no_win = 0x08000000
+    init_clean = (initial_dir or "").strip().replace("'", "''")
+    if kind == "dir":
+        script = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
+            "$d.Description='选择本地 GGUF 模型目录';"
+            + (f"if(Test-Path '{init_clean}'){{$d.SelectedPath='{init_clean}'}};" if init_clean else "")
+            + "if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){Write-Output $d.SelectedPath}"
+        )
+    else:
+        if kind == "runtime_exe":
+            flt = "llama-server.exe|llama-server.exe|可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*"
+            title = "选择 llama-server.exe"
+        else:
+            flt = "GGUF 模型文件 (*.gguf)|*.gguf|所有文件 (*.*)|*.*"
+            title = "选择本地 GGUF 模型"
+        script = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "$d=New-Object System.Windows.Forms.OpenFileDialog;"
+            f"$d.Title='{title}';$d.Filter='{flt}';"
+            + (f"if(Test-Path '{init_clean}'){{$d.InitialDirectory='{init_clean}'}};" if init_clean else "")
+            + "if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){Write-Output $d.FileName}"
+        )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            creationflags=no_win,
+        )
+        out = (res.stdout or "").strip()
+        return out.splitlines()[-1].strip() if out else ""
+    except Exception as e:
+        print(f"[pick_path] WinForms 选择框失败: {e}", file=sys.stderr)
+        return ""
+
+
+def _probe_single_url(url, timeout=0.8):
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with op.open(req, timeout=timeout) as r:
+        return r.status == 200
+
+
+def server_healthy(host=HOST, port=PORT, timeout=0.6):
+    """检查 llama-server 是否已完成权重加载并可提供推理（GET /health == 200）。"""
+    if not port_busy(port):
+        return False
+    try:
+        return _probe_single_url(f"http://{host}:{port}/health", timeout=timeout)
+    except Exception:
+        return False
+
+
+def is_local_ready(cfg=None):
+    """检查当前选择的本地提供方是否就绪，返回 (ready: bool, reason: str)。"""
+    c = cfg if cfg is not None else load_trans_engine_config()
+    prov = (c.get("local_provider") or "managed").strip().lower()
+    if prov == "ollama":
+        model = (c.get("local_ollama_model") or "").strip()
+        url = (c.get("local_ollama_url") or "http://127.0.0.1:11434").strip().rstrip("/")
+        if not model:
+            return False, "未选择 Ollama 模型，请在「翻译引擎 → 本地模型」选择可用模型"
+        try:
+            if _probe_single_url(f"{url}/api/tags", timeout=0.8):
+                return True, ""
+        except Exception:
+            pass
+        return False, f"Ollama 服务未启动或不可达（{url}）"
+    if prov == "lmstudio":
+        model = (c.get("local_lmstudio_model") or "").strip()
+        url = (c.get("local_lmstudio_url") or "http://127.0.0.1:1234").strip().rstrip("/")
+        if not model:
+            return False, "未选择 LM Studio 模型，请在「翻译引擎 → 本地模型」选择可用模型"
+        v1 = url if url.endswith("/v1") else f"{url}/v1"
+        try:
+            if _probe_single_url(f"{v1}/models", timeout=0.8):
+                return True, ""
+        except Exception:
+            pass
+        return False, f"LM Studio 服务未启动或不可达（{url}）"
+    if not port_busy(PORT):
+        return False, "本地模型后端未启动（8899 无监听），请启动模型或切换为云端/API引擎"
+    if not server_healthy(HOST, PORT):
+        return False, "本地模型正在加载权重，请稍候几秒再试"
+    return True, ""
+
+
+def start_server(model=None, ngl=None, threads=None, ctx=None, profile=None, cfg=None):
     """启动 llama-server（隐藏控制台），返回进程对象。"""
     if port_busy():
         raise RuntimeError(f"端口 {PORT} 已被占用")
-    exe = str(server_path())
-    mp = str(model_path(model))
-    # CREATE_NO_WINDOW: venv pythonw 是跳板会 re-exec，DETACHED 会飘可见黑窗
-    flags = 0x08000000 | 0x00000200 | 0x01000000  # NO_WINDOW | NEW_PROC_GROUP | BREAKAWAY
+    c = cfg if cfg is not None else load_trans_engine_config()
+    ngl_val = int(c.get("ngl", 99) if ngl is None else ngl)
+    threads_val = int(c.get("threads", 6) if threads is None else threads)
+    ctx_val = int(c.get("ctx", 4096) if ctx is None else ctx)
+
+    exe = str(server_path(c))
+    mp = model_path(model, c)
+    meta = lmm.read_gguf_metadata(mp)
+    eff_profile = lmm.resolve_prompt_profile(
+        profile if profile is not None else c.get("local_model_profile", "auto"),
+        mp.name,
+        meta,
+    )
+    extra_args = lmm.llama_server_extra_args(eff_profile)
+
+    # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP：
+    # PyInstaller onefile 引导器（runw.exe）把子进程放进不带 BREAKAWAY_OK 的 Job Object，
+    # 传入 CREATE_BREAKAWAY_FROM_JOB (0x01000000) 在冻结版 exe 中必报 WinError 5 拒绝访问；
+    # DETACHED_PROCESS 会削弱 CREATE_NO_WINDOW 导致偶发黑窗闪现，故沿用 NO_WINDOW | NEW_PROC_GROUP。
+    flags = 0x08000000 | 0x00000200
     cmd = [
-        exe, "-m", mp, "--jinja", "--alias", "Qwen3.5-4B-Q4_K_M",
-        # 2026-09-19: 关闭思考链。实测（b10679 + Qwen3.5-4B，150 tok 请求）：
-        #   --chat-template-kwargs '{"enable_thinking":false}' → 无效，仍烧满思考
-        #   --reasoning-budget 0                               → 无效
-        #   -rea off                                           → 生效（150tok→43tok，3.3s→1.1s）
-        # 且 --reasoning-format none 与 -rea off 叠加会残留空 <think></think> 标签在正文，
-        # 改用 auto：think 若出现则归入 reasoning_content，正文保持干净。
-        "-rea", "off",
-        "--reasoning-format", "auto",
-        "-ngl", str(ngl), "-t", str(threads), "-fa", "1",
-        "-c", str(ctx), "--port", str(PORT), "--host", HOST, "--no-webui",
+        exe, "-m", str(mp), "--alias", mp.stem,
+        *extra_args,
+        "-ngl", str(ngl_val), "-t", str(threads_val), "-fa", "1",
+        "-c", str(ctx_val), "--port", str(PORT), "--host", HOST, "--no-webui",
     ]
     return subprocess.Popen(cmd, creationflags=flags,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -155,50 +338,102 @@ class ThinkFilter:
         return "" if self.in_think else self.buf
 
 
+def _resolve_local_request_ctx(host=HOST, port=PORT):
+    """按配置解析本地推理端点、模型名与 prompt_profile。"""
+    cfg = load_trans_engine_config()
+    prov = (cfg.get("local_provider") or "managed").strip().lower()
+    if prov == "ollama":
+        base = (cfg.get("local_ollama_url") or "http://127.0.0.1:11434").strip().rstrip("/")
+        if base.endswith("/chat/completions"):
+            url = base
+        elif base.endswith("/v1"):
+            url = f"{base}/chat/completions"
+        else:
+            url = f"{base}/v1/chat/completions"
+        mdl = (cfg.get("local_ollama_model") or "").strip()
+        if not mdl:
+            raise RuntimeError("未选择 Ollama 模型")
+        prof = lmm.resolve_prompt_profile(cfg.get("local_model_profile", "auto"), mdl)
+        return url, mdl, prof, False
+    if prov == "lmstudio":
+        base = (cfg.get("local_lmstudio_url") or "http://127.0.0.1:1234").strip().rstrip("/")
+        if base.endswith("/chat/completions"):
+            url = base
+        elif base.endswith("/v1"):
+            url = f"{base}/chat/completions"
+        else:
+            url = f"{base}/v1/chat/completions"
+        mdl = (cfg.get("local_lmstudio_model") or "").strip()
+        if not mdl:
+            raise RuntimeError("未选择 LM Studio 模型")
+        prof = lmm.resolve_prompt_profile(cfg.get("local_model_profile", "auto"), mdl)
+        return url, mdl, prof, False
+
+    active = get_active_local_model(cfg)
+    meta = None
+    try:
+        mp = model_path(active, cfg)
+        meta = lmm.read_gguf_metadata(mp)
+        name_for_prof = mp.name
+    except Exception:
+        name_for_prof = Path(active).name if active else "Qwen3.5-4B-Q4_K_M.gguf"
+    prof = lmm.resolve_prompt_profile(cfg.get("local_model_profile", "auto"), name_for_prof, meta)
+    url = f"http://{host}:{port}/v1/chat/completions"
+    return url, None, prof, True
+
+
+def _open_local_completion(url, payload_dict, timeout):
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    payload = json.dumps(payload_dict).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    return op.open(req, timeout=timeout)
+
+
 def translate(text, to="zh", max_tokens=400, timeout=60, host=HOST, port=PORT):
     """同步翻译，返回字符串。失败抛异常。"""
-    sys_prompt = SYS_ZH if to == "zh" else SYS_EN
-    # ProxyHandler({}) 显式绕 7890：否则本地 8899 也被代理劫持
-    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    payload = json.dumps({
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": text},
-        ],
-        "max_tokens": max_tokens,
-        "temperature": 0.3,
-        "top_p": 0.9,
-        "stream": False,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }).encode()
-    req = urllib.request.Request(
-        f"http://{host}:{port}/v1/chat/completions",
-        data=payload, headers={"Content-Type": "application/json"})
-    with op.open(req, timeout=timeout) as r:
+    url, mdl, prof, is_managed = _resolve_local_request_ctx(host=host, port=port)
+    structured = is_managed and prof == "translategemma"
+    payload_dict = lmm.build_translation_payload(
+        prof, text, to=to, stream=False, max_tokens=max_tokens,
+        model=mdl, structured_gemma=structured,
+    )
+    try:
+        r = _open_local_completion(url, payload_dict, timeout)
+    except urllib.error.HTTPError as e:
+        if structured and e.code in (400, 422, 500):
+            payload_dict = lmm.build_translation_payload(
+                prof, text, to=to, stream=False, max_tokens=max_tokens,
+                model=mdl, structured_gemma=False,
+            )
+            r = _open_local_completion(url, payload_dict, timeout)
+        else:
+            raise
+    with r:
         data = json.load(r)
     return strip_think(data["choices"][0]["message"]["content"])
 
 
 def translate_stream(text, to="zh", max_tokens=400, timeout=60, host=HOST, port=PORT):
     """流式翻译，yield 每个 chunk。首字延迟约 0.5s。"""
-    sys_prompt = SYS_ZH if to == "zh" else SYS_EN
-    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    payload = json.dumps({
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": text},
-        ],
-        "max_tokens": max_tokens,
-        "temperature": 0.3,
-        "top_p": 0.9,
-        "stream": True,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }).encode()
-    req = urllib.request.Request(
-        f"http://{host}:{port}/v1/chat/completions",
-        data=payload, headers={"Content-Type": "application/json"})
+    url, mdl, prof, is_managed = _resolve_local_request_ctx(host=host, port=port)
+    structured = is_managed and prof == "translategemma"
+    payload_dict = lmm.build_translation_payload(
+        prof, text, to=to, stream=True, max_tokens=max_tokens,
+        model=mdl, structured_gemma=structured,
+    )
+    try:
+        r = _open_local_completion(url, payload_dict, timeout)
+    except urllib.error.HTTPError as e:
+        if structured and e.code in (400, 422, 500):
+            payload_dict = lmm.build_translation_payload(
+                prof, text, to=to, stream=True, max_tokens=max_tokens,
+                model=mdl, structured_gemma=False,
+            )
+            r = _open_local_completion(url, payload_dict, timeout)
+        else:
+            raise
     flt = ThinkFilter()
-    with op.open(req, timeout=timeout) as r:
+    with r:
         for line in r:
             line = line.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
@@ -251,6 +486,19 @@ def load_trans_engine_config():
         "api_model": "gpt-4o-mini",
         "baidu_appid": "",             # 百度翻译开放平台（可选，配了才启用该源）
         "baidu_key": "",
+        "local_provider": "managed",   # managed | ollama | lmstudio
+        "local_model": "",             # 空时自动回落到 config.json:model 或默认模型
+        "local_model_profile": "auto", # auto | qwen_think | hy_mt | translategemma | generic_chat
+        "local_models_dir": "",
+        "local_runtime_path": "",
+        "local_custom_models": [],
+        "local_ollama_url": "http://127.0.0.1:11434",
+        "local_ollama_model": "",
+        "local_lmstudio_url": "http://127.0.0.1:1234",
+        "local_lmstudio_model": "",
+        "ngl": 99,
+        "threads": 6,
+        "ctx": 4096,
     }
     if CONFIG_FILE.exists():
         try:
@@ -258,7 +506,15 @@ def load_trans_engine_config():
                 data = json.load(f)
                 for k, v in defaults.items():
                     if k in data:
-                        defaults[k] = data[k]
+                        if k == "local_custom_models":
+                            defaults[k] = [str(x) for x in data[k]] if isinstance(data[k], list) else []
+                        elif k in ("ngl", "threads", "ctx"):
+                            try:
+                                defaults[k] = int(data[k])
+                            except (TypeError, ValueError):
+                                pass
+                        else:
+                            defaults[k] = data[k]
         except Exception:
             pass
     return defaults
@@ -274,6 +530,9 @@ def save_trans_engine_config(cfg_updates):
         except Exception:
             cur = {}
     cur.update(cfg_updates)
+    lm = (cfg_updates.get("local_model") or "").strip() if "local_model" in cfg_updates else ""
+    if lm:
+        cur["model"] = lm
     # 原子替换：config.json 同时被热键设置（selection.save_config）读写，
     # frozen 修复后本函数写的是同一个真实文件，截断式直写会互相写坏。
     tmp = CONFIG_FILE.with_suffix(".json.tmp")

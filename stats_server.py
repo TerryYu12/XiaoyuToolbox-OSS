@@ -29,6 +29,7 @@ import urllib.request
 import stats_api
 import ai_hub
 import translate_backend
+import local_model_manager
 import dark_frame
 import clipboard_history
 import clash_node_check
@@ -64,6 +65,411 @@ _trans_popup = None
 def set_trans_popup(popup):
     global _trans_popup
     _trans_popup = popup
+
+
+# 本地翻译模型后端回调（由 tray_app 注册；独立运行 stats_server 时自动用兜底实现）
+_local_backend_cbs = {}
+_local_fallback_lock = threading.RLock()
+_local_fallback_state = {"state": "stopped"}
+_EXT_PROBE_LOCK = threading.Lock()
+_EXT_PROBE_CACHE = {"ts": 0.0, "key": None, "data": None}
+
+
+def set_local_backend_callbacks(toggle=None, restart=None, ensure=None,
+                                get_state=None, pick_path=None):
+    _local_backend_cbs.update({
+        k: v for k, v in {
+            "toggle": toggle,
+            "restart": restart,
+            "ensure": ensure,
+            "get_state": get_state,
+            "pick_path": pick_path,
+        }.items() if v is not None
+    })
+
+
+def _local_fallback_ensure(force=True):
+    with _local_fallback_lock:
+        if translate_backend.port_busy():
+            _local_fallback_state["state"] = "running"
+            return True
+        _local_fallback_state["state"] = "starting"
+        try:
+            translate_backend.start_server()
+            if translate_backend.wait_ready():
+                _local_fallback_state["state"] = "running"
+                return True
+            _local_fallback_state["state"] = "error"
+            return False
+        except Exception as e:
+            print(f"[local_trans] 兜底启动失败: {e}", file=sys.stderr)
+            _local_fallback_state["state"] = "error"
+            return False
+
+
+def _local_fallback_restart():
+    with _local_fallback_lock:
+        if translate_backend.port_busy():
+            translate_backend.kill_server_by_port(translate_backend.PORT)
+            deadline = time.time() + 3.0
+            while time.time() < deadline and translate_backend.port_busy():
+                time.sleep(0.15)
+        _local_fallback_state["state"] = "stopped"
+        return _local_fallback_ensure(force=True)
+
+
+def _local_fallback_toggle():
+    if translate_backend.port_busy():
+        translate_backend.kill_server_by_port(translate_backend.PORT)
+        _local_fallback_state["state"] = "stopped"
+    else:
+        threading.Thread(target=_local_fallback_ensure, kwargs={"force": True}, daemon=True).start()
+
+
+def _get_external_probe(ollama_url, lmstudio_url, force=False):
+    ol = (ollama_url or "http://127.0.0.1:11434").strip().rstrip("/")
+    lms = (lmstudio_url or "http://127.0.0.1:1234").strip().rstrip("/")
+    key = (ol, lms)
+    now = time.time()
+    with _EXT_PROBE_LOCK:
+        if (not force and _EXT_PROBE_CACHE["data"] is not None
+                and _EXT_PROBE_CACHE["key"] == key
+                and (now - _EXT_PROBE_CACHE["ts"]) < 5.0):
+            return _EXT_PROBE_CACHE["data"]
+    data = local_model_manager.probe_external_services(ollama_url=ol, lmstudio_url=lms, timeout=1.0)
+    with _EXT_PROBE_LOCK:
+        _EXT_PROBE_CACHE.update({"ts": time.time(), "key": key, "data": data})
+    return data
+
+
+def _local_status_payload(force_probe=False):
+    cfg = translate_backend.load_trans_engine_config()
+    prov = (cfg.get("local_provider") or "managed").strip().lower()
+    models_dir = (cfg.get("local_models_dir") or "").strip()
+    custom_models = cfg.get("local_custom_models") or []
+    hardware = local_model_manager.detect_hardware()
+    scanned = local_model_manager.scan_local_models(
+        models_dir=models_dir,
+        custom_models=custom_models,
+    )
+    recommended = local_model_manager.get_recommended_catalog(
+        scanned,
+        models_dir=models_dir,
+        hardware=hardware,
+    )
+    downloads = local_model_manager.download_manager.snapshot()
+    runtime = local_model_manager.inspect_runtime(cfg.get("local_runtime_path", ""))
+    external = _get_external_probe(
+        cfg.get("local_ollama_url"),
+        cfg.get("local_lmstudio_url"),
+        force=force_probe,
+    )
+    ready, ready_err = translate_backend.is_local_ready(cfg)
+    get_state_fn = _local_backend_cbs.get("get_state")
+    backend_state = get_state_fn() if get_state_fn else _local_fallback_state["state"]
+    if prov == "managed":
+        if ready:
+            backend_state = "running"
+        elif translate_backend.port_busy() or backend_state == "starting":
+            backend_state = "starting"
+        elif backend_state == "running":
+            backend_state = "stopped"
+    elif ready:
+        backend_state = "running"
+
+    active_model = translate_backend.get_active_local_model(cfg)
+    active_meta = None
+    for item in scanned:
+        if (os.path.normcase(item["path"]) == os.path.normcase(active_model)
+                or item["filename"].lower() == os.path.basename(active_model).lower()):
+            active_meta = item.get("gguf")
+            break
+    eff_target = active_model
+    if prov == "ollama":
+        eff_target = cfg.get("local_ollama_model", "")
+    elif prov == "lmstudio":
+        eff_target = cfg.get("local_lmstudio_model", "")
+    eff_profile = local_model_manager.resolve_prompt_profile(
+        cfg.get("local_model_profile", "auto"),
+        os.path.basename(eff_target) if eff_target else active_model,
+        active_meta if prov == "managed" else None,
+    )
+
+    cfg_subset = {
+        k: cfg.get(k)
+        for k in (
+            "trans_engine", "local_provider", "local_model", "local_model_profile",
+            "local_models_dir", "local_runtime_path", "local_custom_models",
+            "local_ollama_url", "local_ollama_model",
+            "local_lmstudio_url", "local_lmstudio_model",
+            "ngl", "threads", "ctx",
+        )
+    }
+    return {
+        "ok": True,
+        "provider": prov,
+        "running": bool(ready),
+        "ready_error": ready_err,
+        "port": translate_backend.PORT,
+        "backend_state": backend_state,
+        "active_model": active_model,
+        "active_display": translate_backend.get_active_local_display_name(cfg),
+        "effective_profile": eff_profile,
+        "runtime": runtime,
+        "hardware": hardware,
+        "downloads": downloads,
+        "models_dir": models_dir or str(local_model_manager.default_models_dir()),
+        "default_models_dir": str(local_model_manager.default_models_dir()),
+        "local_models": scanned,
+        "external": external,
+        "recommended": recommended,
+        "profiles": list(local_model_manager.PROMPT_PROFILES.values()),
+        "config": cfg_subset,
+    }
+
+
+def _handle_local_select(body):
+    before = translate_backend.load_trans_engine_config()
+    updates = {}
+
+    if "local_provider" in body:
+        prov = str(body["local_provider"] or "").strip().lower()
+        if prov not in ("managed", "ollama", "lmstudio"):
+            return {"ok": False, "error": f"未知本地提供方: {prov}"}, 400
+        updates["local_provider"] = prov
+
+    if "local_model_profile" in body:
+        prof = str(body["local_model_profile"] or "auto").strip().lower()
+        if prof not in local_model_manager.PROMPT_PROFILES:
+            return {"ok": False, "error": f"未知模板配置: {prof}"}, 400
+        updates["local_model_profile"] = prof
+
+    for key in (
+        "local_model", "local_models_dir", "local_runtime_path",
+        "local_ollama_url", "local_ollama_model",
+        "local_lmstudio_url", "local_lmstudio_model",
+    ):
+        if key in body and body[key] is not None:
+            updates[key] = str(body[key]).strip()
+
+    if "trans_engine" in body and body["trans_engine"] in ("local", "cloud", "api"):
+        updates["trans_engine"] = body["trans_engine"]
+
+    for num_key, lo, hi in (("ngl", 0, 999), ("threads", 1, 64), ("ctx", 512, 131072)):
+        if num_key in body and body[num_key] is not None and str(body[num_key]).strip() != "":
+            try:
+                val = int(body[num_key])
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"{num_key} 必须为整数"}, 400
+            updates[num_key] = max(lo, min(hi, val))
+
+    custom_list = list(before.get("local_custom_models") or [])
+    if "local_custom_models" in body:
+        if not isinstance(body["local_custom_models"], list):
+            return {"ok": False, "error": "local_custom_models 必须为数组"}, 400
+        custom_list = [str(x).strip() for x in body["local_custom_models"] if str(x).strip()]
+        updates["local_custom_models"] = custom_list
+
+    if body.get("add_custom_model"):
+        add_path = str(body["add_custom_model"]).strip().strip('"')
+        if not os.path.isfile(add_path) or not add_path.lower().endswith(".gguf"):
+            return {"ok": False, "error": f"文件不存在或不是 .gguf: {add_path}"}, 400
+        meta = local_model_manager.read_gguf_metadata(add_path)
+        if not meta.get("valid_gguf"):
+            return {"ok": False, "error": meta.get("error") or "无效 GGUF 文件"}, 400
+        norm_add = os.path.normcase(os.path.abspath(add_path))
+        if not any(os.path.normcase(os.path.abspath(x)) == norm_add for x in custom_list):
+            custom_list.append(add_path)
+        updates["local_custom_models"] = custom_list
+        if body.get("activate", True) and "local_model" not in updates:
+            updates["local_model"] = add_path
+            updates.setdefault("local_provider", "managed")
+
+    if body.get("remove_custom_model"):
+        rm_norm = os.path.normcase(os.path.abspath(str(body["remove_custom_model"]).strip()))
+        custom_list = [x for x in custom_list if os.path.normcase(os.path.abspath(x)) != rm_norm]
+        updates["local_custom_models"] = custom_list
+
+    ok = translate_backend.save_trans_engine_config(updates)
+    if not ok:
+        return {"ok": False, "error": "保存配置失败"}, 500
+
+    new_cfg = translate_backend.load_trans_engine_config()
+    prov = (new_cfg.get("local_provider") or "managed").strip().lower()
+    restart_keys = (
+        "local_model", "local_model_profile", "local_runtime_path",
+        "local_models_dir", "ngl", "threads", "ctx",
+    )
+    changed_server_cfg = any(updates.get(k) != before.get(k) for k in restart_keys if k in updates)
+    need_restart = (prov == "managed") and (
+        bool(body.get("restart"))
+        or (translate_backend.port_busy() and (
+            changed_server_cfg or (before.get("local_provider") or "managed") != "managed"
+        ))
+    )
+    if need_restart:
+        try:
+            translate_backend.server_path(new_cfg)
+            translate_backend.model_path(None, new_cfg)
+        except FileNotFoundError as e:
+            return {
+                "ok": True,
+                "restarting": False,
+                "warning": str(e),
+                "status": _local_status_payload(force_probe=False),
+            }, 200
+        restart_fn = _local_backend_cbs.get("restart") or _local_fallback_restart
+        threading.Thread(target=restart_fn, daemon=True).start()
+
+    return {
+        "ok": True,
+        "restarting": need_restart,
+        "status": _local_status_payload(force_probe=False),
+    }, 200
+
+
+def _handle_local_toggle(body):
+    action = str(body.get("action") or "toggle").strip().lower()
+    if action not in ("start", "stop", "restart", "toggle"):
+        return {"ok": False, "error": f"不支持的动作: {action}"}, 400
+    cfg = translate_backend.load_trans_engine_config()
+    busy = translate_backend.port_busy()
+
+    if action == "stop" or (action == "toggle" and busy):
+        toggle_fn = _local_backend_cbs.get("toggle")
+        if toggle_fn and action == "toggle":
+            toggle_fn()
+        else:
+            translate_backend.kill_server_by_port(translate_backend.PORT)
+        return {
+            "ok": True,
+            "action": "stop",
+            "running": translate_backend.port_busy(),
+            "state": "stopped",
+        }, 200
+
+    if action == "start" and busy:
+        healthy = translate_backend.server_healthy()
+        return {
+            "ok": True,
+            "action": "start",
+            "running": healthy,
+            "state": "running" if healthy else "starting",
+        }, 200
+
+    try:
+        translate_backend.server_path(cfg)
+        translate_backend.model_path(None, cfg)
+    except FileNotFoundError as e:
+        return {"ok": False, "error": str(e)}, 400
+
+    if action == "restart":
+        fn = _local_backend_cbs.get("restart") or _local_fallback_restart
+        threading.Thread(target=fn, daemon=True).start()
+    else:
+        ensure_fn = _local_backend_cbs.get("ensure") or _local_fallback_ensure
+        threading.Thread(target=ensure_fn, kwargs={"force": True}, daemon=True).start()
+
+    return {
+        "ok": True,
+        "action": action,
+        "running": translate_backend.port_busy(),
+        "state": "starting",
+    }, 200
+
+
+def _handle_local_pick(body):
+    kind = str(body.get("kind") or "gguf").strip().lower()
+    if kind not in ("gguf", "dir", "runtime_exe"):
+        return {"ok": False, "error": f"不支持的选择类型: {kind}"}, 400
+    cfg = translate_backend.load_trans_engine_config()
+    init_dir = str(body.get("initial_dir") or "").strip()
+    if not init_dir and kind == "dir":
+        init_dir = str(cfg.get("local_models_dir") or "").strip()
+    pick_fn = _local_backend_cbs.get("pick_path") or translate_backend.pick_path_winforms
+    picked = pick_fn(kind=kind, initial_dir=init_dir)
+    if not picked:
+        return {"ok": False, "cancelled": True, "path": ""}, 200
+    res = {"ok": True, "cancelled": False, "path": picked}
+    if kind == "gguf":
+        meta = local_model_manager.read_gguf_metadata(picked)
+        res["gguf"] = meta
+        res["inferred_profile"] = local_model_manager.infer_prompt_profile(
+            os.path.basename(picked), meta
+        )
+    return res, 200
+
+
+def _handle_local_runtime_install(body):
+    backend = str(body.get("backend") or "vulkan").strip().lower()
+    try:
+        task = local_model_manager.download_manager.start_runtime_install(backend=backend)
+        return {"ok": True, "task": task}, 200
+    except Exception as e:
+        return {"ok": False, "error": str(e)}, 400
+
+
+def _handle_local_model_download(body):
+    model_id = str(body.get("model_id") or "").strip()
+    if not model_id:
+        return {"ok": False, "error": "缺少 model_id"}, 400
+    cfg = translate_backend.load_trans_engine_config()
+    models_dir = (cfg.get("local_models_dir") or "").strip()
+    try:
+        task = local_model_manager.download_manager.start_model_download(
+            model_id=model_id,
+            models_dir=models_dir,
+        )
+        return {"ok": True, "task": task}, 200
+    except Exception as e:
+        return {"ok": False, "error": str(e)}, 400
+
+
+def _handle_local_download_cancel(body):
+    task_id = str(body.get("task_id") or "").strip()
+    if not task_id:
+        return {"ok": False, "error": "缺少 task_id"}, 400
+    discard = bool(body.get("discard", False))
+    cfg = translate_backend.load_trans_engine_config()
+    models_dir = (cfg.get("local_models_dir") or "").strip()
+    task = local_model_manager.download_manager.cancel_task(
+        task_id=task_id,
+        discard=discard,
+        models_dir=models_dir,
+    )
+    return {"ok": True, "task": task, "status": _local_status_payload(force_probe=False)}, 200
+
+
+def _handle_local_model_delete(body):
+    target_path = str(body.get("path") or "").strip()
+    if not target_path:
+        return {"ok": False, "error": "缺少待删除文件路径"}, 400
+    cfg = translate_backend.load_trans_engine_config()
+    models_dir = (cfg.get("local_models_dir") or "").strip()
+    prov = (cfg.get("local_provider") or "managed").strip().lower()
+    if prov == "managed" and translate_backend.port_busy():
+        try:
+            active_p = translate_backend.model_path(None, cfg)
+            if os.path.normcase(os.path.abspath(str(active_p))) == os.path.normcase(os.path.abspath(target_path)):
+                return {"ok": False, "error": "该模型正在 8899 运行中，请先停止服务或切换到其他模型"}, 400
+        except Exception:
+            pass
+    try:
+        res = local_model_manager.delete_managed_model(target_path, models_dir=models_dir)
+    except FileNotFoundError as e:
+        return {"ok": False, "error": str(e)}, 404
+    except Exception as e:
+        return {"ok": False, "error": str(e)}, 400
+
+    # 若被删文件正是当前记录的 local_model，回落为空以便自动选用其它可用模型
+    active_raw = (cfg.get("local_model") or "").strip()
+    if active_raw and (
+        os.path.normcase(os.path.abspath(active_raw)) == os.path.normcase(os.path.abspath(target_path))
+        or os.path.basename(active_raw).lower() == os.path.basename(target_path).lower()
+    ):
+        translate_backend.save_trans_engine_config({"local_model": ""})
+
+    return {"ok": True, "deleted": res["deleted"], "status": _local_status_payload(force_probe=False)}, 200
 
 
 def _find_webui():
@@ -821,11 +1227,13 @@ def toolbox_status():
     }
     try:
         import translate_backend as tb
+        ready, _reason = tb.is_local_ready(trans_cfg)
         st["translate"] = {
-            "running": bool(tb.port_busy()),
+            "running": bool(ready),
             "port": tb.PORT,
             "engine": trans_cfg.get("trans_engine", "cloud"),
-            "model": tb.model_path().name if tb.port_busy() else "Qwen3.5-4B-Q4_K_M.gguf",
+            "provider": trans_cfg.get("local_provider", "managed"),
+            "model": tb.get_active_local_display_name(trans_cfg),
         }
     except Exception as e:
         st["translate"] = {"running": False, "error": str(e)[:80]}
@@ -957,6 +1365,9 @@ def _dispatch_get_table(path, q):
         "/api/codex/status": _codex_get_status,
         "/api/codex/quota": _codex_get_quota,
         "/api/translate/config": lambda _q: (translate_backend.load_trans_engine_config(), 200),
+        "/api/translate/local/status": lambda q: (_local_status_payload(
+            force_probe=str((q.get("probe") or [""])[0]).lower() in ("1", "true", "yes")
+        ), 200),
         "/api/clipboard/history": lambda _q: (clipboard_history.get_state(), 200),
         "/api/games/epic": lambda _q: (epic_claimer.get_state(), 200),
         "/api/agent-monitor/state": _agent_monitor_get_state,
@@ -979,6 +1390,27 @@ def _dispatch_post_table(path, body):
     if path == "/api/modules/uninstall":
         ret = module_runtime.uninstall_module(str(body.get("id") or ""), delete_data=bool(body.get("deleteData")))
         return True, (200 if ret.get("ok") else 400), ret
+    if path == "/api/translate/local/select":
+        payload, code = _handle_local_select(body)
+        return True, code, payload
+    if path == "/api/translate/local/toggle":
+        payload, code = _handle_local_toggle(body)
+        return True, code, payload
+    if path == "/api/translate/local/pick":
+        payload, code = _handle_local_pick(body)
+        return True, code, payload
+    if path == "/api/translate/local/runtime/install":
+        payload, code = _handle_local_runtime_install(body)
+        return True, code, payload
+    if path == "/api/translate/local/model/download":
+        payload, code = _handle_local_model_download(body)
+        return True, code, payload
+    if path == "/api/translate/local/download/cancel":
+        payload, code = _handle_local_download_cancel(body)
+        return True, code, payload
+    if path == "/api/translate/local/model/delete":
+        payload, code = _handle_local_model_delete(body)
+        return True, code, payload
     if path == "/api/games/epic/refresh":
         return True, 200, epic_claimer.refresh_now(force=True)
     if path == "/api/games/epic/claim":
@@ -1407,11 +1839,13 @@ class Handler(BaseHTTPRequestHandler):
                 if len(text) > 5000:
                     text = text[:5000]
 
-                # 若明确指定本地引擎，检查 8899 是否就绪
+                # 若明确指定本地引擎，按 local_provider 检查是否就绪
                 cfg = translate_backend.load_trans_engine_config()
                 actual_engine = engine or cfg.get("trans_engine", "cloud")
-                if actual_engine == "local" and not translate_backend.port_busy():
-                    return self._json({"error": "本地模型后端未启动（8899 无监听），请启动模型或切换为云端/API引擎"}, 503)
+                if actual_engine == "local":
+                    ready, err = translate_backend.is_local_ready(cfg)
+                    if not ready:
+                        return self._json({"error": err}, 503)
 
                 t0 = time.time()
                 try:

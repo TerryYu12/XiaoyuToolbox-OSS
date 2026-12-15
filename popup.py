@@ -704,7 +704,8 @@ class TransPopup:
     @staticmethod
     def _engine_label():
         try:
-            from translate_backend import load_trans_engine_config
+            from translate_backend import (load_trans_engine_config,
+                                           get_active_local_display_name)
             cfg = load_trans_engine_config()
             eng = cfg.get("trans_engine", "cloud")
             if eng == "cloud":
@@ -712,7 +713,8 @@ class TransPopup:
             if eng == "api":
                 m = (cfg.get("api_model") or "").split("/")[-1].strip()
                 return f"AI·{m[:24]}" if m else "AI API"
-            return "本地 Qwen3.5"
+            name = get_active_local_display_name(cfg)
+            return f"本地·{name[:22]}" if name else "本地大模型"
         except Exception:
             return ""
 

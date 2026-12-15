@@ -16,6 +16,7 @@
 线程模型：主线程跑 pywebview GUI（6.x 强制主线程），
   托盘 + 全局热键 + Win32 消息循环在后台线程。
 """
+import contextlib
 import ctypes
 import json
 import os
@@ -33,8 +34,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from selection import (get_selected_text, load_config, parse_hotkey,
                        save_config)
-from translate_backend import (PORT, HOST, port_busy, start_server,
-                               stop_server, wait_ready)
+from translate_backend import (PORT, HOST, port_busy, server_healthy,
+                               start_server, stop_server, wait_ready,
+                               kill_server_by_port, pick_path_winforms)
 from popup import TransPopup
 from tray_icon import TrayIcon
 
@@ -187,6 +189,42 @@ def request_window_show():
             _win_obj = None             # 窗口已失效：走重建
     _win_open_evt.set()
     return True
+
+
+def pick_local_path(kind="gguf", initial_dir=""):
+    """弹出原生文件/目录选择框：优先复用 pywebview 窗口，兜底独立 STA WinForms 子进程。"""
+    w = _win_obj
+    init_clean = initial_dir if initial_dir and os.path.isdir(initial_dir) else ""
+    if w is not None and _WEBVIEW_OK:
+        try:
+            if kind == "dir":
+                dlg = getattr(getattr(webview, "FileDialog", None), "FOLDER",
+                              getattr(webview, "FOLDER_DIALOG", 20))
+                res = w.create_file_dialog(dlg, directory=init_clean)
+            elif kind == "runtime_exe":
+                dlg = getattr(getattr(webview, "FileDialog", None), "OPEN",
+                              getattr(webview, "OPEN_DIALOG", 10))
+                res = w.create_file_dialog(
+                    dlg,
+                    directory=init_clean,
+                    allow_multiple=False,
+                    file_types=("llama-server (llama-server.exe)", "Executable (*.exe)", "All files (*.*)"),
+                )
+            else:
+                dlg = getattr(getattr(webview, "FileDialog", None), "OPEN",
+                              getattr(webview, "OPEN_DIALOG", 10))
+                res = w.create_file_dialog(
+                    dlg,
+                    directory=init_clean,
+                    allow_multiple=False,
+                    file_types=("GGUF 模型 (*.gguf)", "All files (*.*)"),
+                )
+            if res and len(res) > 0:
+                return str(res[0])
+            return ""
+        except Exception as ex:
+            print(f"[pick] webview 对话框降级 WinForms: {ex}", file=sys.stderr)
+    return pick_path_winforms(kind=kind, initial_dir=init_clean)
 
 
 def _activate_existing_window():
@@ -620,6 +658,8 @@ class ToolboxApp:
         self._selection_busy = False     # 划词取词正借用剪贴板（监听让路）
         self._clip_watch_stop = threading.Event()   # translate 模块卸载时置位
         self._clip_watch_thread = None
+        self._backend_lock = threading.RLock()
+        self._is_real_app = True
 
     # -------------------------------------------------- 后端
     def ensure_backend(self, force=False):
@@ -629,21 +669,64 @@ class ToolboxApp:
         force=True 用于用户显式动作（托盘启停、引擎=local 的划词）——
         否则把 auto_start_backend 关掉会把手动启动一起挡死。
         """
-        if (force or self.cfg.get("auto_start_backend", False)) and not port_busy():
-            self._backend_state = "starting"
+        lock = getattr(self, "_backend_lock", None) or contextlib.nullcontext()
+        with lock:
             try:
-                self.proc = start_server(
-                    model=self.cfg["model"], ngl=self.cfg["ngl"],
-                    threads=self.cfg["threads"], ctx=self.cfg["ctx"])
-                if wait_ready():
-                    self._backend_state = "running"
-                else:
+                from translate_backend import (load_trans_engine_config,
+                                               get_active_local_model)
+                cfg_eng = load_trans_engine_config()
+            except Exception:
+                cfg_eng = {}
+                get_active_local_model = lambda _c=None: self.cfg.get("model", "Qwen3.5-4B-Q4_K_M.gguf")
+
+            if (cfg_eng.get("local_provider") or "managed").strip().lower() != "managed":
+                self._backend_state = "running"
+                return
+
+            if getattr(self, "_is_real_app", False):
+                self.cfg = load_config()
+
+            if (force or self.cfg.get("auto_start_backend", False)) and not port_busy():
+                self._backend_state = "starting"
+                try:
+                    model_arg = (cfg_eng.get("local_model") or "").strip() or self.cfg.get("model") or get_active_local_model(cfg_eng)
+                    ngl_arg = cfg_eng.get("ngl", self.cfg.get("ngl", 99)) if "ngl" in cfg_eng else self.cfg.get("ngl", 99)
+                    threads_arg = cfg_eng.get("threads", self.cfg.get("threads", 6)) if "threads" in cfg_eng else self.cfg.get("threads", 6)
+                    ctx_arg = cfg_eng.get("ctx", self.cfg.get("ctx", 4096)) if "ctx" in cfg_eng else self.cfg.get("ctx", 4096)
+                    self.proc = start_server(
+                        model=model_arg,
+                        ngl=ngl_arg,
+                        threads=threads_arg,
+                        ctx=ctx_arg,
+                        profile=cfg_eng.get("local_model_profile", "auto"),
+                        cfg=cfg_eng or None,
+                    )
+                    if wait_ready():
+                        self._backend_state = "running"
+                    else:
+                        self._backend_state = "error"
+                except Exception as e:
+                    print("后端启动失败:", e, file=sys.stderr)
                     self._backend_state = "error"
-            except Exception as e:
-                print("后端启动失败:", e, file=sys.stderr)
-                self._backend_state = "error"
-        elif port_busy():
-            self._backend_state = "running"
+            elif port_busy():
+                if server_healthy():
+                    self._backend_state = "running"
+                elif self._backend_state != "error":
+                    self._backend_state = "starting"
+
+    def restart_backend(self):
+        """停止旧 8899 实例并按最新配置重新拉起。"""
+        lock = getattr(self, "_backend_lock", None) or contextlib.nullcontext()
+        with lock:
+            if port_busy():
+                self._kill_by_port()
+                deadline = time.time() + 3.0
+                while time.time() < deadline and port_busy():
+                    time.sleep(0.15)
+            self._backend_state = "stopped"
+            self.ensure_backend(force=True)
+            ok = port_busy() and self._backend_state == "running"
+            return ok, self._backend_state
 
     def toggle_backend(self):
         if port_busy():
@@ -654,20 +737,7 @@ class ToolboxApp:
                              kwargs={"force": True}, daemon=True).start()
 
     def _kill_by_port(self):
-        # CREATE_NO_WINDOW: windowed exe 下 netstat/taskkill 会闪控制台黑框
-        no_win = 0x08000000
-        try:
-            out = subprocess.run(
-                ["netstat", "-ano"], capture_output=True, text=True, timeout=8,
-                creationflags=no_win)
-            for line in out.stdout.splitlines():
-                if f":{PORT}" in line and "LISTENING" in line:
-                    pid = line.strip().split()[-1]
-                    subprocess.run(["taskkill", "/F", "/PID", pid],
-                                   capture_output=True, timeout=8,
-                                   creationflags=no_win)
-        except Exception as e:
-            print("杀进程失败:", e, file=sys.stderr)
+        kill_server_by_port(PORT)
 
     # -------------------------------------------------- 热键
     def register_hotkeys(self):
@@ -700,18 +770,33 @@ class ToolboxApp:
 
     # -------------------------------------------------- 翻译动作
     def _backend_or_start(self):
-        # 只有引擎=local 才需要 llama-server；cloud/api 引擎不该把它拉起来
+        # 只有引擎=local 才需要本地推理；cloud/api 引擎不该把它拉起来
         try:
-            from translate_backend import load_trans_engine_config
-            eng = load_trans_engine_config().get("trans_engine", "cloud")
+            from translate_backend import load_trans_engine_config, is_local_ready
+            cfg_eng = load_trans_engine_config()
+            eng = cfg_eng.get("trans_engine", "cloud")
         except Exception:
+            cfg_eng = {}
             eng = "cloud"
+            is_local_ready = None
         if eng != "local":
+            return True
+        prov = (cfg_eng.get("local_provider") or "managed").strip().lower()
+        if prov in ("ollama", "lmstudio") and is_local_ready is not None:
+            ok, reason = is_local_ready(cfg_eng)
+            if not ok:
+                self._toast(reason or "本地外部推理服务未就绪")
+                return False
             return True
         if not port_busy():
             self._toast("后端未启动，正在拉起…")
             self.ensure_backend(force=True)
             if not port_busy():
+                self._toast("后端启动失败，检查模型/显存")
+                return False
+        elif not server_healthy():
+            self._toast("模型正在加载中，请稍候…")
+            if not wait_ready(timeout=60):
                 self._toast("后端启动失败，检查模型/显存")
                 return False
         return True
@@ -890,9 +975,16 @@ class ToolboxApp:
         # 顺带拉起 Token 统计仪表盘服务（8790，供 webui 前端调用真数据）
         try:
             from stats_server import (start_in_thread, set_window_show_callback,
-                                      set_trans_popup)
+                                      set_trans_popup, set_local_backend_callbacks)
             set_window_show_callback(request_window_show)
             set_trans_popup(self.popup)     # 设置页浮窗大小实时预览用
+            set_local_backend_callbacks(
+                toggle=self.toggle_backend,
+                restart=self.restart_backend,
+                ensure=self.ensure_backend,
+                get_state=lambda: self._backend_state,
+                pick_path=pick_local_path,
+            )
             start_in_thread()
         except Exception as e:
             print("统计服务启动失败:", e, file=sys.stderr)
@@ -910,8 +1002,8 @@ class ToolboxApp:
         # 真托盘
         self.tray = TrayIcon(
             on_double_click=request_window_show,
-            on_status=lambda: self._backend_state if not port_busy()
-            else "running",
+            on_status=lambda: "running" if server_healthy()
+            else ("starting" if port_busy() else self._backend_state),
             on_dashboard=request_window_show,
             on_toggle=lambda: threading.Thread(target=self.toggle_backend,
                                                daemon=True).start(),
