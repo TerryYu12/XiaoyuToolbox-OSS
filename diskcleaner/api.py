@@ -26,6 +26,14 @@ from .cleaner import clean, recycle_bin_size, empty_recycle_bin
 from .rules import ALL_RULES, CATEGORY_NAMES, RISK_NAMES
 from .spacesniffer import get_spacesniffer_tree, reveal_in_explorer, launch_native_spacesniffer
 from .ai_report import build_ai_decision_report, save_ai_report_to_disk
+from .protection import (
+    get_protected_paths,
+    add_protected_path,
+    remove_protected_path,
+    get_active_process_roots,
+    get_env_critical_caches,
+    is_under_any,
+)
 from . import perm
 
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
@@ -298,6 +306,13 @@ def _dispatch_get(path: str) -> tuple:
             })
         return True, 200, {"rules": rules, "count": len(rules)}
 
+    if path == "/api/protected_paths":
+        return True, 200, {
+            "paths": get_protected_paths(),
+            "active_process_roots": get_active_process_roots(),
+            "env_caches": get_env_critical_caches(),
+        }
+
     if path == "/api/report":
         with LOCK:
             rep = STATE["last_report"]
@@ -430,6 +445,29 @@ def _dispatch_post(path: str, body: dict) -> tuple:
         from .winapp2 import download_winapp2
         ok, msg = download_winapp2()
         return True, (200 if ok else 500), {"ok": ok, "message": msg}
+
+    if path == "/api/protect_path":
+        target = str(body.get("path") or "").strip()
+        action = str(body.get("action") or "add").strip().lower()
+        if action == "remove":
+            ok, msg, paths = remove_protected_path(target)
+            return True, (200 if ok else 400), {"ok": ok, "message": msg, "paths": paths}
+        ok, msg, paths = add_protected_path(target)
+        removed = 0
+        if ok and target:
+            with LOCK:
+                before = len(STATE["candidates"])
+                STATE["candidates"] = [
+                    c for c in STATE["candidates"]
+                    if not is_under_any(c.path, [target])
+                ]
+                removed = before - len(STATE["candidates"])
+        return True, (200 if ok else 400), {
+            "ok": ok,
+            "message": msg,
+            "paths": paths,
+            "removed_candidates": removed,
+        }
 
     if path in ("/api/spacesniffer/tree", "/api/cleaner/spacesniffer/tree"):
         t_path = body.get("path")

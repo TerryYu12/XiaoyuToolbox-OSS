@@ -21,6 +21,14 @@ from typing import Optional
 
 from .analyzer import Candidate
 from .scanner import human
+from .protection import (
+    AI_RUNTIME_REGEXES,
+    AI_WORKSPACE_FILES,
+    AI_WORKSPACE_DIRS,
+    ProtectionContext,
+    is_ai_critical_file,
+    has_noclean_marker,
+)
 
 # ---------- 回收站支持（Windows 用 winshell/send2trash，缺失则降级） ----------
 _SEND2TRASH = None
@@ -49,7 +57,7 @@ _PROGFILES_RE = re.compile(r"^[a-z]:/program files(\s\(x86\))?(/|$)")
 _RUNTIME_RES = [
     re.compile(r"^[a-z]:/users/[^/]+/appdata/roaming/uv/(python|tools)(/|$)"),
     re.compile(r"^[a-z]:/users/[^/]+/appdata/local/python(/|$)"),
-    re.compile(r"^[a-z]:/users/[^/]+/\.workbuddy(/|$)"),
+    *AI_RUNTIME_REGEXES,
 ]
 # 目录根本身拒绝（相等匹配，不影响其子项）：用户主目录、AppData 三根、
 # 系统目录根等。防止 --paths 手滑把整个 User Profile 送走。
@@ -81,7 +89,7 @@ _SAFE_LEAF_DIRS = {
 
 
 def is_project_protected(path: str) -> tuple[bool, str]:
-    """检查路径是否属于项目工程核心资产，防止误删整个工程或代码仓库。
+    """检查路径是否属于项目工程或 AI 工作区核心资产，防止误删整个工程或关键状态。
     返回 (is_protected, reason)。
     """
     np = path.replace("\\", "/").rstrip("/").lower()
@@ -95,19 +103,33 @@ def is_project_protected(path: str) -> tuple[bool, str]:
     if base_name.startswith(".env") or base_name.endswith((".pem", ".key", ".keystore", ".jks", ".pfx", ".secret")):
         return True, "敏感配置文件/证书密钥，绝对禁止删除"
 
+    # 2b. AI 工作区核心规范/标记文件与状态目录
+    ai_crit, ai_reason = is_ai_critical_file(path)
+    if ai_crit:
+        return True, ai_reason
+
+    # 2c. .noclean / .cleanerignore 标记保护
+    if has_noclean_marker(path):
+        return True, "存在 .noclean/.cleanerignore 保护标记"
+
     # 3. 如果自身是 Git 仓库根目录（含 .git 子目录），坚决禁止整目录删除！
     if os.path.isdir(path):
         git_dir = os.path.join(path, ".git")
         if os.path.exists(git_dir):
             return True, f"代码仓库根目录 ({os.path.basename(path)})，绝对禁止整目录清理"
 
-        # 4. 如果是项目工程根（含有 package.json / pyproject.toml / cargo.toml 等且不是纯粹的缓存目录）
+        # 4. 如果是项目工程根或 AI 工作区根（含有清单或 AI 标记文件且不是纯粹的缓存目录）
         if base_name not in _SAFE_LEAF_DIRS:
             try:
                 with os.scandir(path) as it:
-                    found_manifests = [e.name for e in it if e.name.lower() in _PROJECT_MANIFESTS]
-                    if found_manifests:
-                        return True, f"项目工程核心目录 (包含 {', '.join(found_manifests[:2])})，严禁整目录删除"
+                    found_markers = [
+                        e.name for e in it
+                        if e.name.lower() in _PROJECT_MANIFESTS
+                        or e.name.lower() in AI_WORKSPACE_FILES
+                        or e.name.lower() in AI_WORKSPACE_DIRS
+                    ]
+                    if found_markers:
+                        return True, f"项目/AI 工作区核心目录 (包含 {', '.join(found_markers[:2])})，严禁整目录删除"
             except OSError:
                 pass
 
@@ -539,11 +561,23 @@ def clean(candidates: list, dry_run: bool = True, use_trash: bool = True,
     # 不动"（实测事故）。并行 8 线程 + 逐项 tick 修复。
     exec_dirs: list = []    # [(path, size)] 目录：逐个 _remove_tree
     exec_files: list = []   # [(path, size)] 文件：批量送回收站
+    prot_ctx = ProtectionContext(include_processes=True)
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=8) as pool:
         exists_flags = list(pool.map(os.path.exists, [t[0] for t in todo]))
     for (path, size, is_dir), ex_flag in zip(todo, exists_flags):
-        # 护栏 1：受保护路径（含工程核心保护与系统保护）
+        # 护栏 1：用户白名单/.noclean/AI核心文件/活跃进程工作区/工程保护/系统保护
+        hard_excl, hard_reason = prot_ctx.is_hard_excluded(path)
+        if hard_excl:
+            report.results.append(CleanResult(path, "skipped", size, f"保护护栏: {hard_reason}"))
+            report.total_skipped += 1
+            tick(1, path)
+            continue
+        if prot_ctx.is_active_runtime_path(path):
+            report.results.append(CleanResult(path, "skipped", size, "运行时保护: 活跃进程工作区"))
+            report.total_skipped += 1
+            tick(1, path)
+            continue
         is_proj_prot, proj_reason = is_project_protected(path)
         if is_proj_prot:
             report.results.append(CleanResult(path, "skipped", size, f"工程保护: {proj_reason}"))

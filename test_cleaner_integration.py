@@ -10,8 +10,8 @@ import time
 from diskcleaner import api as cleaner_api
 from diskcleaner.scanner import targeted_scan, scan
 from diskcleaner.analyzer import analyze, summarize
-from diskcleaner.cleaner import clean, is_protected, _in_runtime_tree
-from diskcleaner import rules, perm, winapp2
+from diskcleaner.cleaner import clean, is_protected, is_project_protected, _in_runtime_tree
+from diskcleaner import rules, perm, winapp2, protection
 
 
 class TestCleanerIntegration(unittest.TestCase):
@@ -123,6 +123,86 @@ class TestCleanerIntegration(unittest.TestCase):
         self.assertIn("recreate_cost", d)
         self.assertIn("advice", d)
         self.assertIn("insight", d)
+
+    def test_ai_workspace_and_critical_cache_protection(self):
+        # 1. AI 工具状态目录前后护栏保持一致
+        for p in (
+            r"C:\Users\test\.claude\projects\foo\session.jsonl",
+            r"C:\Users\test\.gemini\antigravity\brain\x.md",
+            r"C:\Users\test\.hermes\state.db",
+            r"C:\Users\test\.openclaw\config.json",
+            r"C:\Users\test\.ssh\id_ed25519",
+        ):
+            self.assertTrue(rules.in_protected_zone(p), p)
+            self.assertTrue(is_protected(p), p)
+
+        # 2. 关键开发/AI/显卡缓存不再标为 safe（避免一键全选误清）
+        for rid in ("uv-cache", "pip-cache", "npm-cache", "nvidia-dxcache", "d3dscache", "py-cache", "pyc-files"):
+            self.assertNotEqual(rules.RULES_BY_ID[rid].risk, "safe", rid)
+        self.assertGreaterEqual(rules.RULES_BY_ID["user-temp"].min_age_days, 7)
+
+        # 3. .noclean 标记与 AI 工作区核心文件保护
+        temp_dir = tempfile.mkdtemp(prefix="xy_noclean_test_")
+        orig_local = os.environ.get("LOCALAPPDATA")
+        fake_local = tempfile.mkdtemp(prefix="xy_localappdata_")
+        try:
+            os.environ["LOCALAPPDATA"] = fake_local
+            ws_dir = os.path.join(temp_dir, "ai_ws")
+            os.makedirs(os.path.join(ws_dir, "__pycache__"), exist_ok=True)
+            with open(os.path.join(ws_dir, "AGENTS.md"), "w", encoding="utf-8") as f:
+                f.write("# rules")
+            with open(os.path.join(ws_dir, "__pycache__", "mod.pyc"), "wb") as f:
+                f.write(b"x" * 2048)
+
+            self.assertTrue(is_project_protected(ws_dir)[0])
+            self.assertTrue(is_project_protected(os.path.join(ws_dir, "AGENTS.md"))[0])
+
+            # 未放 .noclean 前，工作区内的 __pycache__ 风险至少为 review 且带 AI 工作区标记
+            res = scan(temp_dir)
+            cands = analyze(res, include_files=True)
+            self.assertTrue(any("__pycache__" in c.path for c in cands))
+            for c in cands:
+                self.assertNotEqual(c.risk, "safe")
+                self.assertTrue(c.is_ai_workspace)
+
+            # 放置 .noclean 后，扫描分析整子树剪枝，且 clean() 强制跳过
+            with open(os.path.join(ws_dir, ".noclean"), "w", encoding="utf-8") as f:
+                f.write("")
+            cands_after = analyze(res, include_files=True)
+            self.assertEqual(len(cands_after), 0)
+            for c in cands:
+                c.selected = True
+            rep = clean(cands, dry_run=True, use_trash=False)
+            self.assertEqual(rep.total_freed, 0)
+            self.assertEqual(rep.total_skipped, len(cands))
+
+            # 4. API 白名单增删闭环
+            handled, code, payload = cleaner_api.dispatch(
+                "POST", "/api/cleaner/protect_path", {"path": ws_dir, "action": "add"}
+            )
+            self.assertTrue(handled)
+            self.assertEqual(code, 200)
+            self.assertTrue(payload["ok"])
+            self.assertIn(os.path.normpath(ws_dir), protection.get_protected_paths())
+
+            handled, code, payload = cleaner_api.dispatch("GET", "/api/cleaner/protected_paths", {})
+            self.assertTrue(handled)
+            self.assertEqual(code, 200)
+            self.assertIn(os.path.normpath(ws_dir), payload["paths"])
+
+            handled, code, payload = cleaner_api.dispatch(
+                "POST", "/api/cleaner/protect_path", {"path": ws_dir, "action": "remove"}
+            )
+            self.assertTrue(handled)
+            self.assertEqual(code, 200)
+            self.assertEqual(protection.get_protected_paths(), [])
+        finally:
+            if orig_local is None:
+                os.environ.pop("LOCALAPPDATA", None)
+            else:
+                os.environ["LOCALAPPDATA"] = orig_local
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            shutil.rmtree(fake_local, ignore_errors=True)
 
 
 if __name__ == "__main__":

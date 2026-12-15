@@ -25,6 +25,7 @@
   let cleanerInitialized = false;
   let cleanerAiReportText = '';
   let cleanerAiReportPath = '';
+  let cleanerProtPaths = [];
 
   const cleanerH = n => {
     const u = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -49,6 +50,12 @@
       if (btnWinapp2) btnWinapp2.onclick = openCleanerWinapp2;
       const btnElevate = document.getElementById('cleanerBtnElevate');
       if (btnElevate) btnElevate.onclick = cleanerElevate;
+      const btnProtMgr = document.getElementById('cleanerBtnProtectMgr');
+      if (btnProtMgr) btnProtMgr.onclick = toggleCleanerProtectMgr;
+      const btnProtClose = document.getElementById('cleanerProtCloseBtn');
+      if (btnProtClose) btnProtClose.onclick = () => toggleCleanerProtectMgr(false);
+      const btnProtAdd = document.getElementById('cleanerProtAddBtn');
+      if (btnProtAdd) btnProtAdd.onclick = () => addCleanerProtectedPath();
       const btnLaunchNative = document.getElementById('cleanerBtnLaunchNative');
       if (btnLaunchNative) btnLaunchNative.onclick = () => launchNativeSpaceSniffer();
       const btnAiReport = document.getElementById('cleanerBtnAiReport');
@@ -72,6 +79,7 @@
       const btnDoClean = document.getElementById('cleanerBtnDoClean');
       if (btnDoClean) btnDoClean.onclick = () => doCleanerClean(false);
     }
+    loadCleanerProtectedPaths();
     fetch('/api/cleaner/status').then(r => r.json()).then(s => {
       if (s.has_result) loadCleanerResult();
       else if (s.scanning) {
@@ -394,8 +402,11 @@
             <span style="font-weight:600">${escapeHtml(c.title)}</span>
             ${c.owner_app ? `<span class="cleaner-tag cleaner-tag-app" title="所属应用"><i class="ph ph-cube"></i> ${escapeHtml(c.owner_app)}</span>` : ''}
             ${c.cache_type ? `<span class="cleaner-tag cleaner-tag-type" title="缓存性质"><i class="ph ph-tag"></i> ${escapeHtml(c.cache_type)}</span>` : ''}
+            ${c.is_ai_workspace ? `<span class="cleaner-tag cleaner-tag-ai" title="检测到 AI 工作区标记"><i class="ph ph-robot"></i> AI工作区</span>` : ''}
+            ${c.git_dirty ? `<span class="cleaner-tag cleaner-tag-dirty" title="Git 仓库存在未提交修改"><i class="ph ph-git-branch"></i> 未提交</span>` : ''}
             ${c.is_group ? ` <span class="cleaner-tag-group">×${c.group_count} 项</span>` : ''}
             <span class="cleaner-type-icon">${c.is_dir ? '📁' : '📄'}</span>
+            <button type="button" class="cleaner-btn-protect" onclick="protectCleanerCand(${c.uid})" title="加入永久保护区（后续扫描与清理均跳过）"><i class="ph ph-shield-plus"></i> 保护</button>
           </div>
 
           <div class="cleaner-path">${escapeHtml(c.path)}</div>
@@ -912,6 +923,118 @@
       alert('调起请求异常: ' + e);
     }
   }
+
+  async function loadCleanerProtectedPaths() {
+    try {
+      const resp = await fetch('/api/cleaner/protected_paths');
+      if (!resp.ok) return;
+      const j = await resp.json();
+      renderCleanerProtectedPanel(j.paths || [], j.active_process_roots || [], j.env_caches || {});
+    } catch (_) {}
+  }
+
+  function renderCleanerProtectedPanel(paths, activeRoots, envCaches) {
+    cleanerProtPaths = paths || [];
+    const cntEl = document.getElementById('cleanerProtCount');
+    if (cntEl) cntEl.textContent = String(cleanerProtPaths.length);
+    const listEl = document.getElementById('cleanerProtList');
+    if (listEl) {
+      if (!cleanerProtPaths.length) {
+        listEl.innerHTML = '<div class="cleaner-prot-empty">暂无自定义保护路径（内置已默认保护 .claude / .gemini / .codex / .hermes / .openclaw / .workbuddy / .zcode / .ssh 等运行态目录）</div>';
+      } else {
+        listEl.innerHTML = cleanerProtPaths.map((p, idx) => `
+          <div class="cleaner-prot-row">
+            <span class="p" title="${escapeHtml(p)}">${escapeHtml(p)}</span>
+            <button type="button" class="btn-ghost sm" onclick="removeCleanerProtectedIdx(${idx})">移除</button>
+          </div>`).join('');
+      }
+    }
+    const actEl = document.getElementById('cleanerProtActiveInfo');
+    if (actEl) {
+      const envEntries = Object.entries(envCaches || {});
+      const parts = [];
+      if (activeRoots && activeRoots.length) {
+        parts.push(`运行时活跃工作区 (${activeRoots.length}): ${activeRoots.slice(0, 3).map(escapeHtml).join(' · ')}`);
+      }
+      if (envEntries.length) {
+        parts.push(`环境变量缓存 (${envEntries.length}): ${envEntries.slice(0, 3).map(([k, v]) => escapeHtml(v)).join(', ')}`);
+      }
+      actEl.innerHTML = parts.join(' | ');
+    }
+  }
+
+  function toggleCleanerProtectMgr(force) {
+    const panel = document.getElementById('cleanerProtPanel');
+    if (!panel) return;
+    const show = force !== undefined ? force : (panel.style.display === 'none');
+    panel.style.display = show ? 'block' : 'none';
+    if (show) loadCleanerProtectedPaths();
+  }
+
+  async function addCleanerProtectedPath(explicitPath) {
+    const inp = document.getElementById('cleanerProtInput');
+    const path = (explicitPath !== undefined ? explicitPath : (inp ? inp.value : '')).trim();
+    if (!path) {
+      alert('请输入要保护的目录路径');
+      return;
+    }
+    try {
+      const resp = await fetch('/api/cleaner/protect_path', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path, action: 'add' })
+      });
+      const j = await resp.json();
+      if (!resp.ok || !j.ok) {
+        alert((j && j.message) || '添加保护失败');
+        return;
+      }
+      if (explicitPath === undefined && inp) inp.value = '';
+      await loadCleanerProtectedPaths();
+      if (j.removed_candidates > 0) {
+        const normP = path.replace(/[\\/]+/g, '/').toLowerCase().replace(/\/+$/, '');
+        cleanerCands = cleanerCands.filter(c => {
+          const cp = (c.path || '').replace(/[\\/]+/g, '/').toLowerCase().replace(/\/+$/, '');
+          return !(cp === normP || cp.startsWith(normP + '/'));
+        });
+        cleanerCandByUid = {};
+        cleanerCands.forEach((c, i) => { c.uid = i; cleanerCandByUid[i] = c; });
+        renderCleanerTable();
+      }
+    } catch (e) {
+      alert('请求失败: ' + e);
+    }
+  }
+
+  async function removeCleanerProtectedPath(path) {
+    try {
+      const resp = await fetch('/api/cleaner/protect_path', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path, action: 'remove' })
+      });
+      const j = await resp.json();
+      if (resp.ok && j.ok) {
+        await loadCleanerProtectedPaths();
+      }
+    } catch (e) {
+      alert('移除失败: ' + e);
+    }
+  }
+  async function removeCleanerProtectedIdx(idx) {
+    const path = cleanerProtPaths[idx];
+    if (!path) return;
+    await removeCleanerProtectedPath(path);
+  }
+  window.removeCleanerProtectedIdx = removeCleanerProtectedIdx;
+  window.removeCleanerProtectedPath = removeCleanerProtectedPath;
+
+  async function protectCleanerCand(uid) {
+    const c = cleanerCandByUid[uid];
+    if (!c || !c.path) return;
+    await addCleanerProtectedPath(c.path);
+  }
+  window.protectCleanerCand = protectCleanerCand;
 
   window.initCleaner = initCleaner;
   window.launchNativeSpaceSniffer = launchNativeSpaceSniffer;

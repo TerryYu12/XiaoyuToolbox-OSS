@@ -17,6 +17,7 @@ from .scanner import ScanResult, human, is_reparse
 from .rules import (ALL_RULES, Rule, classify, matches_any, norm,
                     CATEGORY_NAMES, RISK_NAMES, rules_for_drive, drive_of,
                     in_protected_zone, RuleIndex)
+from .protection import ProtectionContext, AI_SENSITIVE_RULES
 from . import perm
 
 
@@ -52,6 +53,8 @@ class Candidate:
     project_name: str = ""
     project_root: str = ""
     project_warning: str = ""
+    is_ai_workspace: bool = False
+    git_dirty: bool = False
 
     @property
     def size_h(self) -> str:
@@ -83,6 +86,36 @@ def _dir_mtime(path: str) -> float:
         return os.path.getmtime(path)
     except OSError:
         return 0.0
+
+
+def _dir_recent_within(path: str, cutoff: float, max_entries: int = 120) -> bool:
+    """判断目录或其浅层子项是否存在 mtime > cutoff 的近期写入（防 %TEMP% 活跃子目录误判）。"""
+    try:
+        if os.path.getmtime(path) > cutoff:
+            return True
+    except OSError:
+        return False
+    seen = 0
+    stack = [(path, 0)]
+    while stack and seen < max_entries:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    seen += 1
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        if st.st_mtime > cutoff:
+                            return True
+                        if depth < 2 and e.is_dir(follow_symlinks=False) and not is_reparse(e.path):
+                            stack.append((e.path, depth + 1))
+                    except OSError:
+                        pass
+                    if seen >= max_entries:
+                        break
+        except OSError:
+            pass
+    return False
 
 
 def _possible_files(file_iter, rules, min_size):
@@ -155,6 +188,7 @@ def analyze(res: ScanResult, rules=None, include_files: bool = True,
     now = time.time()
     # 前缀索引：规则数多（winapp2 接入后数千条）时避免逐条扫描
     index = RuleIndex(rules)
+    prot_ctx = ProtectionContext(include_processes=True)
 
     def _rule_allowed(r: Rule) -> bool:
         return admin or not r.needs_admin
@@ -165,16 +199,32 @@ def analyze(res: ScanResult, rules=None, include_files: bool = True,
             locked_stats["size"] = locked_stats.get("size", 0) + size
 
     # 1. 目录级匹配
-    needs_mtime = any(r.min_age_days > 0 for r in rules)  # 只有时效规则才需要 mtime
     for path, size in res.aggregated.items():
         if path == res.root:
             continue
         if size < min_size:
             continue
-        mt = _dir_mtime(path) if needs_mtime else 0.0
-        matched = index.match(norm(path), True, mt, now)
+        hard_excl, _ = prot_ctx.is_hard_excluded(path)
+        if hard_excl:
+            continue
+        matched = index.match(norm(path), True, 0.0, now)
         if not matched:
             continue
+        # 时效门禁：仅对真正匹配到 min_age_days > 0 规则的目录检查浅层最新写入时间
+        if any(r.min_age_days > 0 for r in matched):
+            filtered = []
+            for r in matched:
+                if r.min_age_days > 0 and _dir_recent_within(path, now - r.min_age_days * 86400):
+                    continue
+                filtered.append(r)
+            matched = filtered
+            if not matched:
+                continue
+        # 活跃进程工作区保护
+        if prot_ctx.is_active_runtime_path(path):
+            matched = [r for r in matched if r.id not in AI_SENSITIVE_RULES]
+            if not matched:
+                continue
         # 保护区：区域内只放行显式豁免（allow_in_protected）的规则
         if in_protected_zone(path):
             matched = [r for r in matched if r.allow_in_protected]
@@ -194,10 +244,18 @@ def analyze(res: ScanResult, rules=None, include_files: bool = True,
         # 缓存根目录自身不列为候选（整根移动易因占用整体失败），只列其内部子项
         if r.list_children_only:
             continue
+        ctx_info = prot_ctx.inspect_context(path)
+        if ctx_info["git_dirty"] and r.id in AI_SENSITIVE_RULES and r.id not in ("py-cache", "pyc-files"):
+            continue
+        eff_risk = r.risk
+        if (ctx_info["ai_workspace"] or ctx_info["env_var"]) and eff_risk == "safe":
+            eff_risk = "review"
         c = Candidate(
-            path=path, size=size, is_dir=True, mtime=mt,
-            rule_id=r.id, category=r.category, risk=r.risk,
+            path=path, size=size, is_dir=True, mtime=_dir_mtime(path) if r.min_age_days > 0 else 0.0,
+            rule_id=r.id, category=r.category, risk=eff_risk,
             title=r.title, description=r.description,
+            is_ai_workspace=bool(ctx_info["ai_workspace"]),
+            git_dirty=bool(ctx_info["git_dirty"]),
         )
         # 去重：如果父目录已作为候选，子目录不再单列（除非子目录规则风险更低/更具体）
         candidates[path] = c
@@ -214,9 +272,16 @@ def analyze(res: ScanResult, rules=None, include_files: bool = True,
         else:
             file_iter = _iter_files(res.root)
         for path, size, mt, np in _possible_files(file_iter, rules, min_size):
+            hard_excl, _ = prot_ctx.is_hard_excluded(path)
+            if hard_excl:
+                continue
             matched = index.match(np, False, mt, now)
             if not matched:
                 continue
+            if prot_ctx.is_active_runtime_path(path):
+                matched = [r for r in matched if r.id not in AI_SENSITIVE_RULES]
+                if not matched:
+                    continue
             # 保护区：区域内只放行显式豁免的规则
             if in_protected_zone(path):
                 matched = [r for r in matched if r.allow_in_protected]
@@ -234,10 +299,18 @@ def analyze(res: ScanResult, rules=None, include_files: bool = True,
             # 如果该文件已被某个目录候选覆盖（整目录删），跳过单列
             if dirset_norm and _ancestor_in_set(np, dirset_norm):
                 continue
+            ctx_info = prot_ctx.inspect_context(path)
+            if ctx_info["git_dirty"] and r.id in AI_SENSITIVE_RULES and r.id not in ("py-cache", "pyc-files"):
+                continue
+            eff_risk = r.risk
+            if (ctx_info["ai_workspace"] or ctx_info["env_var"]) and eff_risk == "safe":
+                eff_risk = "review"
             c = Candidate(
                 path=path, size=size, is_dir=False, mtime=mt,
-                rule_id=r.id, category=r.category, risk=r.risk,
+                rule_id=r.id, category=r.category, risk=eff_risk,
                 title=r.title, description=r.description,
+                is_ai_workspace=bool(ctx_info["ai_workspace"]),
+                git_dirty=bool(ctx_info["git_dirty"]),
             )
             candidates[path] = c
 
@@ -384,6 +457,8 @@ def _merge_small(candidates: dict, threshold: int) -> dict:
                         f"（{len(items)} 个同类小项合并，清理时全部处理）",
             is_group=True, group_count=len(items),
             group_paths=[[c.path, c.size, c.is_dir] for c in items],
+            is_ai_workspace=any(getattr(c, "is_ai_workspace", False) for c in items),
+            git_dirty=any(getattr(c, "git_dirty", False) for c in items),
         )
         out[g.path] = g
     return out

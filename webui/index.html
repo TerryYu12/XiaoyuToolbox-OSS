@@ -1185,6 +1185,7 @@
               <p class="ph-desc">靶向快速扫描、多盘规则分类与安全清理。只进回收站，默认全不勾选，确认后再清理。</p>
             </div>
             <div class="ph-acts">
+              <button class="btn-ghost" id="cleanerBtnProtectMgr" title="管理白名单保护路径（AI 工作区、核心缓存）"><i class="ph ph-shield-check"></i>保护区 (<span id="cleanerProtCount">0</span>)</button>
               <button class="btn-ghost" id="cleanerBtnLaunchNative" style="color:var(--accent-emerald, #10b981);border-color:rgba(16,185,129,0.35);" title="直接调起官方原生 SpaceSniffer (0延迟/真动态流式/多线程C++引擎)"><i class="ph ph-lightning"></i>SpaceSniffer 磁盘透视</button>
               <button class="btn-ghost" id="cleanerBtnAiReport" title="生成并导出面向 AI 决策的 Markdown 审计报告"><i class="ph ph-robot"></i>导出 AI 决策报告</button>
               <button class="btn-ghost" id="cleanerBtnWinapp2" title="查看或更新 winapp2.ini 社区规则库"><i class="ph ph-sparkle"></i><span id="cleanerWaBadge">社区规则库</span></button>
@@ -1214,6 +1215,20 @@
               <input type="checkbox" id="cleanerChkDeep"> 全盘深扫
             </label>
             <button class="btn-main" id="cleanerBtnScan"><i class="ph ph-lightning"></i>开始扫描</button>
+          </div>
+
+          <!-- 保护区白名单管理面板（可折叠） -->
+          <div class="cleaner-prot-panel" id="cleanerProtPanel" style="display:none;">
+            <div class="cleaner-prot-head">
+              <span><i class="ph ph-shield-check"></i> <b>AI 工作区与关键缓存保护区</b>（命中路径、含 <code>.noclean</code> 标记的目录及活跃进程工作区将跳过扫描与清理）</span>
+              <button type="button" class="btn-ghost sm" id="cleanerProtCloseBtn">收起</button>
+            </div>
+            <div class="cleaner-prot-add">
+              <input type="text" id="cleanerProtInput" class="hud-input" placeholder="输入永久保护路径（如 F:\AI-hub 或 D:\Models）">
+              <button type="button" class="btn-main sm" id="cleanerProtAddBtn"><i class="ph ph-plus"></i>加入保护</button>
+            </div>
+            <div class="cleaner-prot-list" id="cleanerProtList"></div>
+            <div class="cleaner-prot-active" id="cleanerProtActiveInfo"></div>
           </div>
 
           <!-- 扫描与清理状态进度 -->

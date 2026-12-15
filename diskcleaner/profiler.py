@@ -55,15 +55,15 @@ STATIC_PROFILES: Dict[str, dict] = {
         "owner_app": "Node.js (npm)",
         "cache_type": "npm 全局依赖包 Tarball 归档",
         "purpose": "npm install 下载的第三方 npm 模块 .tgz 压缩包全局副本，用于二次安装时离线加速。",
-        "recreate_cost": "完全无损。不影响任何已有项目运行；下次全新安装相同模块时会从 npm 镜像重新下载。",
-        "advice": "放心清理。属于可安全清空的纯离线缓存。",
+        "recreate_cost": "完全无损。不影响已有项目运行；但会移除离线包备份，弱网或离线环境重新安装依赖需联网拉取。",
+        "advice": "建议按需清理。频繁装包或弱网环境可保留；缺空间时再清。",
     },
     "npm-cache-roaming": {
         "owner_app": "Node.js (npm Roaming)",
         "cache_type": "npm 漫游包缓存",
         "purpose": "漫游用户目录下的 npm 安装包缓存备份。",
         "recreate_cost": "完全无损。下次安装自动重新拉取。",
-        "advice": "放心清理。",
+        "advice": "建议按需清理。",
     },
     "pnpm-store": {
         "owner_app": "pnpm 包管理器",
@@ -83,22 +83,22 @@ STATIC_PROFILES: Dict[str, dict] = {
         "owner_app": "Python (pip)",
         "cache_type": "Wheel / Sdist 安装包本地缓存",
         "purpose": "曾经通过 pip install 安装过的 Python 模块 .whl 轮子和源码包本地副本。",
-        "recreate_cost": "完全无损。已安装的 Python 环境与虚拟环境丝毫不受影响；下次安装同版本包时从镜像重新下载。",
-        "advice": "放心清理。特别是 Python 模块频繁更新后，旧版 wheel 纯属占位。",
+        "recreate_cost": "完全无损。已安装环境不受影响；但清空后下次新建 Python 环境需重新联网拉取轮子。",
+        "advice": "建议按需清理。弱网/离线环境建议保留，可定期只清长期未用旧版本。",
     },
     "uv-cache": {
         "owner_app": "uv (高性能 Python 包管理器)",
-        "cache_type": "预编译轮子与下载缓存",
-        "purpose": "uv 在极速构建与安装 Python 依赖时保留的轮子、解压树与 metadata 缓存。",
-        "recreate_cost": "完全无损。不影响任何正在运行的项目；下次 uv pip install 会按需高速重建。",
-        "advice": "放心清理。",
+        "cache_type": "预编译轮子与硬链接存储缓存",
+        "purpose": "uv 在极速构建与安装 Python 依赖时保留的轮子、解压树与硬链接复用缓存。",
+        "recreate_cost": "不影响已建环境，但整删会导致后续 uvx / uv venv 丧失本地硬链接秒装能力并重新下载。",
+        "advice": "建议优先在终端执行 `uv cache prune` 清理悬空缓存，谨慎整目录清空。",
     },
     "uv-cache-alt": {
         "owner_app": "uv (Roaming)",
         "cache_type": "uv 漫游缓存",
         "purpose": "uv 在 roaming 路径下的缓存残留。",
-        "recreate_cost": "完全无损。",
-        "advice": "放心清理。",
+        "recreate_cost": "无损已建环境，但会丢失本地复用缓存。",
+        "advice": "建议优先使用 `uv cache prune`。",
     },
     "cargo-cache": {
         "owner_app": "Rust / Cargo",
@@ -269,22 +269,22 @@ STATIC_PROFILES: Dict[str, dict] = {
         "owner_app": "DirectX / 显卡驱动",
         "cache_type": "Direct3D 着色器编译缓存",
         "purpose": "DirectX 3D 游戏或图形渲染软件编译好的 GPU 着色器二进制，用于消除游戏掉帧卡顿。",
-        "recreate_cost": "无损。下次进游戏时显卡会自动重新编译，首次进入关卡可能稍有微小加载耗时。",
-        "advice": "放心清理。显卡驱动更新或游戏大版本升级后清理可解决很多图形花屏与闪退异常。",
+        "recreate_cost": "无损。下次进游戏或运行 GPU/3D 应用时显卡会自动重新编译，首次加载可能短时掉帧卡顿。",
+        "advice": "建议确认。仅在体积过大、驱动更新后或出现图形异常时清理。",
     },
     "nvidia-glcache": {
         "owner_app": "NVIDIA 显卡驱动 (GeForce / RTX)",
         "cache_type": "OpenGL 着色器缓存 (GLCache)",
         "purpose": "NVIDIA 显卡驱动为 OpenGL 应用程序编译并保留的机器码着色器缓存。",
-        "recreate_cost": "无损。下次启动对应 3D 软件时驱动会自动重新编译。",
-        "advice": "放心清理。",
+        "recreate_cost": "无损。下次启动对应 3D/AI 渲染软件时驱动会自动重新编译（首次冷启动稍慢）。",
+        "advice": "建议确认。常用于消除重复编译卡顿，无明显空间压力可保留。",
     },
     "nvidia-dxcache": {
         "owner_app": "NVIDIA 显卡驱动 (GeForce / RTX)",
         "cache_type": "DirectX 着色器缓存 (DXCache)",
-        "purpose": "NVIDIA 驱动为各类 3A 游戏预编译的 DX11/DX12 着色器指令缓存。",
-        "recreate_cost": "无损。下次启动游戏时自动按需重新编译生成。",
-        "advice": "放心清理。常年不清理很容易积累 4~10 GB 零碎文件。",
+        "purpose": "NVIDIA 驱动为各类 3A 游戏与图形程序预编译的 DX11/DX12 着色器指令缓存。",
+        "recreate_cost": "无损。下次启动游戏时重新编译可能引起短暂帧率波动。",
+        "advice": "建议确认。长期积累达数 GB 时可清理。",
     },
     "amd-shader-cache": {
         "owner_app": "AMD Radeon 显卡驱动",
@@ -385,8 +385,8 @@ STATIC_PROFILES: Dict[str, dict] = {
         "owner_app": "Python 解释器",
         "cache_type": "字节码缓存目录 (__pycache__)",
         "purpose": "Python 运行时预先编译好的 .pyc 字节码文件，加速模块导入速度。",
-        "recreate_cost": "完全无损。下次运行对应的 Python 脚本时，解释器会自动在后台静默重新生成。",
-        "advice": "放心清理。各目录下的 __pycache__ 不含任何人工编写的源代码，清掉毫无坏处。",
+        "recreate_cost": "无损。下次启动对应 Python 脚本或 CLI 工具时重新编译生成，首次导入略慢。",
+        "advice": "建议确认。高频使用的 AI/开发工具所在目录建议保留，已归档旧项目可清理。",
     },
     "pyc-files": {
         "owner_app": "Python 解释器",
@@ -813,7 +813,7 @@ def enrich_candidate(cand, inspector: Optional[OriginInspector] = None):
     cand.insight = profile.insight
     cand.active_refs = profile.active_refs
 
-    # 智能工程归属溯源与安全标识
+    # 智能工程与 AI 工作区归属溯源与安全标识
     proj_info = insp.probe_project_owner(path)
     if proj_info:
         cand.is_project = True
@@ -822,6 +822,31 @@ def enrich_candidate(cand, inspector: Optional[OriginInspector] = None):
         cand.project_warning = f"⚠️ 该项归属于本地工程 [{proj_info[0]}] ({proj_info[1]})。代码安全，但清理后需重新拉取依赖或编译。"
         if not cand.owner_app or cand.owner_app == "未知应用":
             cand.owner_app = proj_info[0]
+
+    try:
+        from .protection import detect_ai_workspace, get_env_critical_caches, norm_path
+        ai_ws = detect_ai_workspace(path)
+        if ai_ws:
+            cand.is_ai_workspace = True
+            cand.is_project = True
+            if not cand.project_root:
+                cand.project_root = ai_ws[1]
+            if not cand.project_name:
+                cand.project_name = ai_ws[0]
+            ai_note = f"🛡️ 位于 {ai_ws[0]} ({ai_ws[1]}) 内，请确认非活跃工具状态后再动"
+            cand.project_warning = f"{cand.project_warning} · {ai_note}" if cand.project_warning else ai_note
+        if getattr(cand, "git_dirty", False):
+            dirty_note = "⚠️ 所属 Git 仓库有未提交更改"
+            cand.project_warning = f"{cand.project_warning} · {dirty_note}" if cand.project_warning else dirty_note
+        env_map = get_env_critical_caches()
+        np = norm_path(path)
+        for ep, ev in env_map.items():
+            if np == ep or np.startswith(ep + "/") or ep.startswith(np + "/"):
+                env_note = f"🔑 命中环境变量 {ev} 指向的关键缓存"
+                cand.insight = f"{cand.insight} · {env_note}" if cand.insight else env_note
+                break
+    except Exception:
+        pass
     return cand
 
 
